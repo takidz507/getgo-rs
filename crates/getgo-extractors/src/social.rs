@@ -260,7 +260,10 @@ fn instagram_oembed_strategy(url: &str, ctx: &ExtractorContext) -> Result<MediaI
         .map(|s| s.trim().trim_start_matches('@').to_string())
         .filter(|s| !s.is_empty());
     let title: String = json.get("title").and_then(|v| v.as_str()).unwrap_or("")
-        .chars().take(200).collect();
+        .chars()
+        .filter(|c| !c.is_control()
+            && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
+        .take(200).collect();
     Err(ExtractError::PreviewOnly(PreviewInfo {
         id: code.clone(),
         site: "instagram".into(),
