@@ -552,7 +552,12 @@ fn handle_stream(stream: &mut TcpStream, state: &Arc<State>, path: &str,
             416 => {
                 // offset وصل/تجاوز النهاية: إذا بعثنا كل المتوقع فهذا إكمال.
                 if headers_sent { return; }
-                return write_range_not_satisfiable(stream, total);
+                // upstream يقدر يعلن الحجم في Content-Range: bytes */TOTAL
+                let upstream_total = resp.headers().get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.rsplit('/').next())
+                    .and_then(|v| v.trim().parse::<u64>().ok());
+                return write_range_not_satisfiable(stream, total.or(upstream_total));
             }
             _ => {
                 if headers_sent && resumes < MAX_RESUMES {
