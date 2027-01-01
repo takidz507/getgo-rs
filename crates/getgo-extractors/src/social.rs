@@ -61,8 +61,16 @@ fn extract_strategy(site: &'static str, strategy: &str, url: &str, ctx: &Extract
     if site == "tiktok" && strategy == "embed" {
         return tiktok_embed_strategy(url, ctx);
     }
+    if site == "instagram" && strategy == "oembed" {
+        return instagram_oembed_strategy(url, ctx);
+    }
     let fetch_url = match (site, strategy) {
+        ("instagram", "canonical") => instagram_canonical_url(url)
+            .ok_or_else(|| ExtractError::RuleOutdated { site, detail: "cannot build canonical URL".into() })?,
         ("instagram", "embed") => instagram_embed_url(url)
+            .ok_or_else(|| ExtractError::RuleOutdated { site, detail: "cannot build embed URL".into() })?,
+        ("instagram", "embed_captioned") => instagram_embed_url(url)
+            .map(|u| format!("{u}captioned/"))
             .ok_or_else(|| ExtractError::RuleOutdated { site, detail: "cannot build embed URL".into() })?,
         ("facebook", "embed") => format!(
             "https://www.facebook.com/plugins/video.php?href={}", urlencoding(url)),
@@ -198,6 +206,63 @@ fn urlencoding(s: &str) -> String {
         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
         _ => format!("%{b:02X}"),
     }).collect()
+}
+
+/// canonical Instagram: /p/<code>/ نظيف بلا params تتبع/لغة (hl/igsh...).
+pub fn instagram_canonical_url(url: &str) -> Option<String> {
+    let code = instagram_code_from_url(url)?;
+    Some(format!("https://www.instagram.com/p/{code}/"))
+}
+
+/// oEmbed العام الرسمي: يثبت أن المنشور عام ويعطي العنوان/المؤلف/الصورة،
+/// بصح ما يعطيش رابط وسائط. إذا وصلنا هنا فالصفحة/embed رجعو shell
+/// تسجيل دخول بلا media؛ نعلنو الحد بصراحة بدل "private/unavailable" المضلل.
+fn instagram_oembed_strategy(url: &str, ctx: &ExtractorContext) -> Result<MediaInfo, ExtractError> {
+    let code = instagram_code_from_url(url)
+        .ok_or_else(|| ExtractError::RuleOutdated { site: "instagram", detail: "cannot resolve shortcode for oEmbed".into() })?;
+    let permalink = format!("https://www.instagram.com/reel/{code}/");
+    let oembed_url = format!("https://www.instagram.com/api/v1/oembed/?url={}", urlencoding(&permalink));
+    let headers = &site_rules("instagram", ctx).headers;
+    let resp = ctx.http.get_text(&oembed_url, headers)
+        .map_err(|e| ExtractError::Network(e.to_string()))?;
+    if resp.status == 429 {
+        return Err(ExtractError::RateLimited { site: "instagram", detail: "oEmbed HTTP 429".into(),
+            retry_after_secs: getgo_net::retry_after_secs(&resp.headers) });
+    }
+    if resp.status == 404 || resp.status == 401 || resp.status == 403 {
+        return Err(ExtractError::AuthRequired { site: "instagram", detail:
+            "Instagram oEmbed refused this post (private/unavailable or login required); no public media".into() });
+    }
+    if resp.status != 200 {
+        return Err(classify_blocked("instagram", resp.status, &resp.body));
+    }
+    let json: Value = serde_json::from_str(&resp.body).map_err(|_| ExtractError::RuleOutdated {
+        site: "instagram", detail: "oEmbed returned non-JSON".into() })?;
+    // بعض ردود oEmbed قد تحمل رابط وسائط مباشر مستقبلًا؛ نستعملوه إن وُجد.
+    for key in ["video_url", "playback_url"] {
+        if let Some(u) = json.get(key).and_then(|v| v.as_str()) {
+            if u.starts_with("http") {
+                return Ok(MediaInfo {
+                    id: code.clone(), site: "instagram".into(),
+                    title: json.get("title").and_then(|v| v.as_str()).unwrap_or("Instagram video").to_string(),
+                    duration_secs: None,
+                    thumbnail: json.get("thumbnail_url").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    streams: vec![stream("oembed".into(), u.to_string(), None, None, None,
+                        Some("avc1".into()), "https://www.instagram.com/")],
+                    warnings: vec![],
+                });
+            }
+        }
+    }
+    let author = json.get("author_name").and_then(|v| v.as_str()).unwrap_or("");
+    let title: String = json.get("title").and_then(|v| v.as_str()).unwrap_or("")
+        .chars().take(80).collect();
+    Err(ExtractError::AuthRequired { site: "instagram", detail: format!(
+        "Instagram oEmbed confirms a public post{} but returns no media URL; \
+         page/embed returned a login-wall shell without public media — \
+         no download without an account/session",
+        if author.is_empty() { String::new() } else { format!(" by @{author}") },
+    ) + &if title.trim().is_empty() { String::new() } else { format!(" (\"{}\")", title.trim()) } })
 }
 
 fn instagram_embed_url(url: &str) -> Option<String> {
@@ -475,14 +540,22 @@ pub fn facebook_id_from_url(url: &str) -> Option<String> {
 // ---------- Instagram ----------
 pub fn parse_instagram_page(html: &str, final_url: &str) -> Option<MediaInfo> {
     let mut streams = Vec::new();
-    for url in json_string_values(html, "video_url") {
-        if url.starts_with("http") && url.contains(".mp4") {
-            streams.push(stream("video_url".into(), url, None, None, None,
-                Some("avc1".into()), "https://www.instagram.com/"));
+    // video_versions: [{url,width,height,...}] في JSON مضمّن بعض variants الصفحة
+    for (i, (url, w, h)) in instagram_video_versions(html).into_iter().enumerate() {
+        streams.push(stream(format!("version-{i}"), url, w, h, None,
+            Some("avc1".into()), "https://www.instagram.com/"));
+    }
+    for key in ["video_url", "playback_url"] {
+        for url in json_string_values(html, key) {
+            if url.starts_with("http") && (url.contains(".mp4") || url.contains("cdninstagram") || url.contains("fbcdn")) {
+                streams.push(stream(key.into(), url, None, None, None,
+                    Some("avc1".into()), "https://www.instagram.com/"));
+            }
         }
     }
     if streams.is_empty() {
-        if let Some(url) = meta_content(html, "og:video") {
+        if let Some(url) = meta_content(html, "og:video:secure_url")
+            .or_else(|| meta_content(html, "og:video")) {
             if url.starts_with("http") {
                 let w = meta_content(html, "og:video:width").and_then(|v| v.parse().ok());
                 let h = meta_content(html, "og:video:height").and_then(|v| v.parse().ok());
@@ -501,6 +574,39 @@ pub fn parse_instagram_page(html: &str, final_url: &str) -> Option<MediaInfo> {
         streams, warnings: vec![],
     })
 }
+/// عناصر "video_versions":[{...,"url":...,"width":N,"height":N}] من JSON مضمّن.
+pub fn instagram_video_versions(html: &str) -> Vec<(String, Option<u32>, Option<u32>)> {
+    let mut out = Vec::new();
+    let mut rest = html;
+    while let Some(idx) = rest.find("\"video_versions\"") {
+        let after = &rest[idx..];
+        // حدّ المصفوفة تقريبيًا عند أول ] بعد الفتح (عناصر مسطحة بلا مصفوفات داخلية)
+        let chunk_end = after.find(']').map(|e| e + 1).unwrap_or(after.len().min(20000));
+        let chunk = &after[..chunk_end.min(after.len())];
+        // كل عنصر يبدا بـ { وينتهي بـ }
+        for obj in chunk.split('{').skip(1) {
+            let obj = obj.split('}').next().unwrap_or("");
+            let wrapped = format!("{{{obj}}}");
+            let url = json_string_values(&wrapped, "url").into_iter().next();
+            if let Some(url) = url {
+                if url.starts_with("http") {
+                    let num = |key: &str| -> Option<u32> {
+                        let needle = format!("\"{key}\":");
+                        let i = obj.find(&needle)? + needle.len();
+                        obj[i..].trim_start().chars().take_while(|c| c.is_ascii_digit())
+                            .collect::<String>().parse().ok()
+                    };
+                    out.push((url, num("width"), num("height")));
+                }
+            }
+        }
+        if chunk_end >= after.len() { break; }
+        rest = &after[chunk_end..];
+        if out.len() >= 12 { break; }
+    }
+    out
+}
+
 pub fn instagram_code_from_url(url: &str) -> Option<String> {
     for marker in ["/reel/", "/reels/", "/p/", "/tv/"] {
         if let Some(idx) = url.find(marker) {
@@ -558,6 +664,20 @@ mod tests {
         assert_eq!(info.id, "ABC123");
         assert_eq!(instagram_embed_url("https://www.instagram.com/p/XYZ/").unwrap(),
             "https://www.instagram.com/reel/XYZ/embed/");
+        assert_eq!(instagram_canonical_url(
+            "https://www.instagram.com/reel/Dg2-dxbRtGR/?hl=ar").unwrap(),
+            "https://www.instagram.com/p/Dg2-dxbRtGR/");
+    }
+    #[test]
+    fn instagram_video_versions_and_playback() {
+        let html = r#"{"video_versions":[{"type":101,"width":720,"height":1280,
+          "url":"https:\/\/cdninstagram.example\/v720.mp4?sig=1"},
+          {"type":102,"width":480,"height":854,"url":"https://cdninstagram.example/v480.mp4"}],
+          "playback_url":"https://video.fbcdn.example/p.mp4"}"#;
+        let info = parse_instagram_page(html, "https://www.instagram.com/reel/ABC/").unwrap();
+        assert_eq!(info.streams.len(), 3);
+        assert_eq!(info.max_height(), 1280);
+        assert_eq!(info.streams[0].width, Some(720));
     }
     #[test]
     fn tiktok_canonical_and_withheld_media() {

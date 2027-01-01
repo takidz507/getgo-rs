@@ -205,6 +205,16 @@ cargo run --release -p getgo-web   # http://127.0.0.1:8787
 مع فحص صارم Host/Origin. TikTok/Pinterest يبقاو على خادم الموقع.
 التفاصيل والتشغيل Windows/Linux: `crates/getgo-local-agent/README.md`.
 
+## Instagram (2027-01-01)
+
+استراتيجيات عامة فقط: صفحة، canonical `/p/<code>/` بلا params، embed،
+embed/captioned، ثم oEmbed الرسمي. الـparser يقرا `video_versions`
+و`video_url`/`playback_url` و`og:video(:secure_url)`. اختبار حي على reel
+`Dg2-dxbRtGR`: oEmbed أثبت أنه عام (عنوان/مؤلف/صورة) بصح ما يعطيش رابط
+وسائط، والصفحة/embed رجعو shell تسجيل دخول بلا media من IP الاختبار والـVPS
+معًا — حد صريح: لا تحميل Instagram بلا حساب/جلسة مستخدم اختيارية لاحقًا،
+وما كاين تجاوز. رسالة الخطأ ولات تقول هذا بدل "private/unavailable".
+
 ## GenericExtractor الآمن
 
 بعد extractors الخاصة، `generic` يخدم المواقع العامة وروابط الوسائط المباشرة:
