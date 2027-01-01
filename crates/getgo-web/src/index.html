@@ -300,6 +300,7 @@
     <button class="ghost" id="infoBtn" type="button" data-i18n="checkLink">Check link</button>
   </div>
 
+  <p class="small" id="localEngineNote"></p>
   <section class="card" id="result"></section>
   </main>
 
@@ -341,6 +342,9 @@ const I18N = {
     singleFile:"The download will be a single file.",
     maxQuality:(site,h,n)=>`${site} · Highest quality ${h}p · ${n} streams`,
     connFail:"Could not connect to the local engine.", downloadFile:"Download file", bytes:"bytes",
+    localOn:"YouTube: local engine connected (your connection). Other sites: website server.",
+    localOff:"YouTube uses the website server. Run the GetGo local engine for YouTube on your connection.",
+    pairPrompt:"Enter the 6-digit pair code shown by the GetGo local engine:", pairFail:"Pairing failed. Check the code in the local engine window and try again.", localTag:"local engine",
     status:{queued:"Queued",extracting:"Extracting",downloading:"Downloading",muxing:"Merging audio",done:"Completed",failed:"Failed"}
   },
   ar: {
@@ -360,6 +364,9 @@ const I18N = {
     singleFile:"سيكون التحميل في ملف واحد.",
     maxQuality:(site,h,n)=>`${site} · أعلى جودة ${h}p · ${n} stream`,
     connFail:"تعذّر الاتصال بالمحرك المحلي.", downloadFile:"تنزيل الملف", bytes:"بايت",
+    localOn:"YouTube: المحرك المحلي متصل (اتصالك). باقي المواقع: خادم الموقع.",
+    localOff:"YouTube يستعمل خادم الموقع. شغّل محرك GetGo المحلي لتحميل YouTube باتصالك.",
+    pairPrompt:"أدخل رمز الاقتران من 6 أرقام الظاهر في محرك GetGo المحلي:", pairFail:"فشل الاقتران. تحقق من الرمز في نافذة المحرك المحلي وحاول مجددًا.", localTag:"محرك محلي",
     status:{queued:"في الانتظار",extracting:"جارٍ الاستخراج",downloading:"جارٍ التحميل",muxing:"جارٍ دمج الصوت",done:"اكتمل",failed:"فشل"}
   }
 };
@@ -378,6 +385,7 @@ function applyLang(lang){
   $("publicNote").textContent = t().publicNote;
   const empty = $("jobsEmpty"); if(empty) empty.innerHTML = t().jobsEmpty;
   $("footerNote").textContent = t().footer;
+  const ln = $("localEngineNote"); if(ln) ln.textContent = localReady ? t().localOn : t().localOff;
   $("langBtn").textContent = t().langBtn;
   syncThemeBtn();
 }
@@ -396,13 +404,90 @@ $("themeBtn").onclick = () => {
 applyLang(LANG);
 $("langBtn").onclick = () => { applyLang(LANG === "ar" ? "en" : "ar"); refreshJobs(); };
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+// --- Local engine (YouTube only): getgo.page -> http://127.0.0.1:47291 ---
+// TikTok/Pinterest/Facebook/Instagram always stay on the website server.
+const LOCAL_BASE = "http://127.0.0.1:47291";
+let localReady = false, localChecked = false;
+const isYouTube = u => { try{ return ["youtube.com","www.youtube.com","m.youtube.com","music.youtube.com","youtu.be","www.youtu.be"].includes(new URL(u).hostname.toLowerCase()); }catch(e){ return false; } };
+const pairToken = () => { try{ return localStorage.getItem("getgo-local-token") || ""; }catch(e){ return ""; } };
+// Auto-pair launch link: https://getgo.page/#pair=<nonce> (single use, 60s).
+// The hash never reaches any server; clear it immediately, then exchange the
+// nonce with the local engine on 127.0.0.1 for a token.
+async function consumeLaunchPair(){
+  const m = location.hash.match(/^#pair=([0-9a-fA-F]{32,})$/);
+  if(!m) return false;
+  const nonce = m[1];
+  try{ history.replaceState(null, "", location.pathname + location.search); }catch(e){ location.hash = ""; }
+  try{
+    const r = await fetch(LOCAL_BASE + "/pair/launch", {method:"POST",
+      headers:{"Content-Type":"application/json"}, body: JSON.stringify({nonce}),
+      signal: AbortSignal.timeout(3000)});
+    const d = await r.json();
+    if(r.ok && d.token){
+      try{ localStorage.setItem("getgo-local-token", d.token); }catch(e){}
+      localPaired = true;
+      return true;
+    }
+  }catch(e){}
+  return false;
+}
+let localPaired = false;
+async function detectLocal(){
+  if(location.port === "47291"){ localChecked = true; return false; }
+  try{
+    const r = await fetch(LOCAL_BASE + "/health", {headers: pairToken() ? {"X-GetGo-Token": pairToken()} : {}, signal: AbortSignal.timeout(1500)});
+    const d = await r.json();
+    localReady = !!((d.ok || d.status === "ok") && d.local_engine && d.youtube_only);
+    localPaired = !!d.paired;
+  }catch(e){ localReady = false; localPaired = false; }
+  localChecked = true;
+  const ln = $("localEngineNote"); if(ln) ln.textContent = localReady ? t().localOn : t().localOff;
+  return localReady;
+}
+async function ensureLocal(){
+  await detectLocal();
+  if(!localReady) return false;
+  if(localPaired && pairToken()) return true;
+  // One-time pairing: engine prints a 6-digit code, we exchange it for a token.
+  try{
+    const pr = await (await fetch(LOCAL_BASE + "/pair/request", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"})).json();
+    if(!pr.request_id) return false;
+    const code = (prompt(t().pairPrompt) || "").trim();
+    if(!code) return false;
+    const cr = await fetch(LOCAL_BASE + "/pair/confirm", {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({request_id: pr.request_id, code})});
+    const cd = await cr.json();
+    if(!cr.ok || !cd.token){ alert(t().pairFail); return false; }
+    try{ localStorage.setItem("getgo-local-token", cd.token); }catch(e){}
+    localPaired = true;
+    return true;
+  }catch(e){ return false; }
+}
+const localHeaders = () => ({"Content-Type":"application/json", "X-GetGo-Token": pairToken()});
 function payload(){
   const mode = document.querySelector('input[name=mode]:checked').value;
   return {url: $("url").value.trim(), quality: mode === "audio" ? "audio" : $("quality").value};
 }
 async function post(path, body){
+  // YouTube -> local engine when available+paired; everything else -> website server.
+  if(isYouTube(body.url) && await ensureLocal()){
+    let r = await fetch(LOCAL_BASE + path, {method:"POST", headers:localHeaders(), body:JSON.stringify(body)});
+    if(r.status === 401){ // stale token: re-pair once, then retry on the local engine
+      try{ localStorage.removeItem("getgo-local-token"); }catch(e){}
+      localPaired = false;
+      if(await ensureLocal()) r = await fetch(LOCAL_BASE + path, {method:"POST", headers:localHeaders(), body:JSON.stringify(body)});
+    }
+    return r.json();
+  }
   const r = await fetch(path, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
   return r.json();
+}
+async function downloadLocalFile(id, name){
+  const r = await fetch(`${LOCAL_BASE}/api/jobs/${id}/file`, {headers:{"X-GetGo-Token": pairToken()}});
+  if(!r.ok) return;
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(await r.blob()); a.download = name || "video"; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
 }
 $("pasteBtn").onclick = async () => {
   try{ $("url").value = (await navigator.clipboard.readText()).trim(); $("url").focus(); }
@@ -438,11 +523,20 @@ $("dlBtn").onclick = async () => {
 async function refreshJobs(){
   try{
     const d = await (await fetch("/api/jobs")).json();
-    if(!d.jobs.length) return;
-    $("jobs").innerHTML = d.jobs.map(j => {
+    let jobs = (d.jobs || []).map(j => ({...j, _local:false}));
+    if(localReady && pairToken()){
+      try{
+        const ld = await (await fetch(LOCAL_BASE + "/api/jobs", {headers:{"X-GetGo-Token": pairToken()}})).json();
+        jobs = (ld.jobs || []).map(j => ({...j, _local:true})).concat(jobs);
+      }catch(e){}
+    }
+    if(!jobs.length) return;
+    $("jobs").innerHTML = jobs.map(j => {
       const pct = j.percent ?? (j.status==="done" ? 100 : 0);
       const dl = j.file_url && j.status==="done"
-        ? `<a class="dl" href="${esc(j.file_url)}" download="${esc(j.file_name||"video")}">${t().downloadFile}</a>` : "";
+        ? (j._local
+            ? `<button class="dl" onclick="downloadLocalFile(${j.id}, '${esc(j.file_name||"video")}')">${t().downloadFile}</button>`
+            : `<a class="dl" href="${esc(j.file_url)}" download="${esc(j.file_name||"video")}">${t().downloadFile}</a>`) : "";
       return `<div class="job"><div class="top"><span>${esc(j.title || j.url)}</span>`+
         `<span class="badge ${esc(j.status)}">${esc(t().status[j.status]||j.status)} · ${esc(j.quality)}</span></div>`+
         `<div class="bar"><i style="width:${pct}%"></i></div>`+
@@ -450,7 +544,7 @@ async function refreshJobs(){
     }).join("");
   }catch(e){ /* المحرك المحلي متوقف؛ نبقي آخر حالة معروضة */ }
 }
-refreshJobs();
+consumeLaunchPair().then(() => detectLocal()).then(refreshJobs);
 setInterval(refreshJobs, 1500);
 $("url").addEventListener("keydown", e => { if(e.key === "Enter") $("dlBtn").click(); });
 </script>

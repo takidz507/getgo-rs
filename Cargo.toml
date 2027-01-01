@@ -9,6 +9,7 @@ members = [
     "crates/getgo-ffi",
     "crates/getgo-cli",
     "crates/getgo-web",
+    "crates/getgo-local-agent",
 ]
 
 [workspace.package]

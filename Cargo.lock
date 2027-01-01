@@ -302,6 +302,19 @@ name = "getgo-ffi"
 version = "0.1.0"
 
 [[package]]
+name = "getgo-local-agent"
+version = "0.2.0"
+dependencies = [
+ "getgo-core",
+ "getgo-extractors",
+ "getgo-net",
+ "getgo-postproc",
+ "getgo-rules",
+ "getrandom 0.2.17",
+ "serde_json",
+]
+
+[[package]]
 name = "getgo-net"
 version = "0.1.0"
 dependencies = [

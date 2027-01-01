@@ -1,0 +1,33 @@
+name: getgo-local-agent binaries
+on:
+  workflow_dispatch:
+  push:
+    tags: ["local-agent-v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: getgo-local-agent-windows-x64
+            bin: target/release/getgo-local-agent.exe
+          - os: ubuntu-latest
+            artifact: getgo-local-agent-linux-x64
+            bin: target/release/getgo-local-agent
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test -p getgo-local-agent
+      - run: cargo build --release -p getgo-local-agent
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.bin }}
+      - name: Attach to release (tags only)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.bin }}

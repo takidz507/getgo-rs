@@ -1,0 +1,19 @@
+[package]
+name = "getgo-local-agent"
+version = "0.2.0"
+edition.workspace = true
+license.workspace = true
+description = "GetGo local engine for YouTube only: getgo.page talks to 127.0.0.1:47291, extraction/download run on the user's own connection. No browser extension, no PO token, no account cookies."
+
+[[bin]]
+name = "getgo-local-agent"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+getrandom = "0.2"
+getgo-core = { path = "../getgo-core" }
+getgo-net = { path = "../getgo-net" }
+getgo-extractors = { path = "../getgo-extractors" }
+getgo-rules = { path = "../getgo-rules" }
+getgo-postproc = { path = "../getgo-postproc" }
