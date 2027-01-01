@@ -1,6 +1,6 @@
 //! YouTube extractor: InnerTube /youtubei/v1/player بعملاء من rules بالترتيب.
 //! إصلاحات Neon (2027-01-01):
-//! - تشخيص كامل: playabilityStatus.status/reason + errorScreen + visitorData في الأخطاء.
+//! - رسائل خطأ قصيرة نظيفة؛ بيانات جلسة الزائر داخلية وما تظهرش في أي رسالة.
 //! - visitorData يُجلب قبل player من صفحة watch (ytcfg) أو visitor_id cookie إذا رجع،
 //!   بلا حساب، ويتمرر X-Goog-Visitor-Id وcontext.client.visitorData.
 //! - headers مطابقة للbody: X-YouTube-Client-Name رقم، version، Origin/Referer لWEB/TVHTML5.
@@ -37,8 +37,8 @@ impl Extractor for YouTubeExtractor {
         let session = fetch_visitor_session(ctx, &video_id);
         if std::env::var_os("GETGO_DEBUG").is_some() {
             eprintln!(
-                "[youtube] visitor_data={} source={} sts={:?} note={}",
-                session.visitor_data.as_deref().unwrap_or("<none>"),
+                "[youtube] visitor_data_present={} source={} sts={:?} note={}",
+                session.visitor_data.is_some(),
                 session.visitor_source.unwrap_or("<none>"),
                 session.signature_timestamp,
                 session.bootstrap_note.as_deref().unwrap_or("-")
@@ -50,7 +50,7 @@ impl Extractor for YouTubeExtractor {
         let desired = ctx.desired_height.unwrap_or(1080);
         let mut merged: Option<MediaInfo> = None;
         let mut attempts_log: Vec<String> = Vec::new();
-        let mut last_err: Option<ExtractError> = None;
+        let mut client_errors: Vec<(String, ExtractError)> = Vec::new();
         let mut botchecks = 0u32;
         for client_key in &strategies {
             if merged.as_ref().map(|m| m.max_height() >= desired).unwrap_or(false) { break; }
@@ -78,60 +78,56 @@ impl Extractor for YouTubeExtractor {
                 }
                 Err((e, report)) => {
                     attempts_log.extend(report.attempts.iter().map(|a| format!("{}#{}:{}", a.strategy, a.attempt, a.outcome)));
-                    if e.kind() == getgo_core::ErrorKind::BotCheck { botchecks += 1; }
-                    last_err = Some(e);
+                    let skipped = report.attempts.iter().any(|a| a.outcome.starts_with("skipped_circuit_open"));
+                    if e.kind() == getgo_core::ErrorKind::BotCheck && !skipped { botchecks += 1; }
+                    client_errors.push((client_key.clone(), e));
                 }
             }
         }
         match merged {
             Some(mut info) => {
                 info.dedupe_streams();
-                info.warnings.push(format!("quality-seek desired={desired}p max={}p attempts: {:?}", info.max_height(), attempts_log));
-                if let Some(v) = &session.visitor_data {
-                    info.warnings.push(format!("visitorData sent (source={})", session.visitor_source.unwrap_or("unknown")));
-                    let _ = v;
-                }
-                if let Some(sts) = session.signature_timestamp {
-                    info.warnings.push(format!("signatureTimestamp sts={sts}"));
-                }
+                let _ = &attempts_log;
                 if info.max_height() < desired {
                     info.warnings.push(format!("max quality {}p < desired {desired}p in this environment; see attempts", info.max_height()));
                 }
                 Ok(info)
             }
-            None => Err(last_err.unwrap_or_else(|| ExtractError::RuleOutdated {
-                site: "youtube", detail: "no InnerTube client succeeded".into() })),
+            None => Err(combine_client_errors(client_errors)),
         }
     }
 }
 
-/// يجمع تشخيص كل العملاء في خطأ أخير واحد، بالأولوية BotCheck ثم AuthRequired.
-#[allow(dead_code)]
-fn combine_errors(errors: Vec<ExtractError>, session: &VisitorSession) -> ExtractError {
+/// رسالة أخيرة قصيرة ونظيفة: عميل: سبب، بلا أي بيانات جلسة داخلية.
+fn combine_client_errors(errors: Vec<(String, ExtractError)>) -> ExtractError {
     if errors.is_empty() {
-        return ExtractError::RuleOutdated {
-            site: "youtube",
-            detail: "no InnerTube client succeeded".into(),
-        };
+        return ExtractError::RuleOutdated { site: "youtube", detail: "no InnerTube client succeeded".into() };
     }
-    let all = errors.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(" | ");
-    let visitor = session.visitor_data.as_deref().unwrap_or("<none>");
-    let detail = format!(
-        "{all} || visitorData={visitor} source={} sts={:?}",
-        session.visitor_source.unwrap_or("<none>"),
-        session.signature_timestamp
-    );
-    if errors.iter().any(|e| matches!(e, ExtractError::BotCheck { .. })) {
+    let detail = errors.iter().map(|(client, e)| {
+        let short = match e.kind() {
+            getgo_core::ErrorKind::BotCheck => "bot check (sign-in confirmation required on this network)".to_string(),
+            getgo_core::ErrorKind::AuthRequired => "sign-in required".to_string(),
+            getgo_core::ErrorKind::NotFound => "video unavailable or private".to_string(),
+            getgo_core::ErrorKind::RateLimited => "rate limited".to_string(),
+            _ => {
+                let d = match e {
+                    ExtractError::RuleOutdated { detail, .. } => detail.clone(),
+                    other => other.to_string(),
+                };
+                d.chars().take(120).collect()
+            }
+        };
+        format!("{client}: {short}")
+    }).collect::<Vec<_>>().join("; ");
+    if errors.iter().all(|(_, e)| e.kind() == getgo_core::ErrorKind::NotFound) {
+        return ExtractError::NotFound(detail);
+    }
+    if errors.iter().any(|(_, e)| e.kind() == getgo_core::ErrorKind::BotCheck) {
         ExtractError::BotCheck { site: "youtube", detail }
-    } else if errors.iter().any(|e| matches!(e, ExtractError::AuthRequired { .. })) {
+    } else if errors.iter().any(|(_, e)| e.kind() == getgo_core::ErrorKind::AuthRequired) {
         ExtractError::AuthRequired { site: "youtube", detail }
     } else {
-        // آخر خطأ مع التشخيص الكامل
-        match errors.into_iter().last().unwrap() {
-            ExtractError::RuleOutdated { site, .. } => ExtractError::RuleOutdated { site, detail },
-            ExtractError::NotFound(_) => ExtractError::NotFound(detail),
-            other => other,
-        }
+        ExtractError::RuleOutdated { site: "youtube", detail }
     }
 }
 
@@ -434,12 +430,10 @@ pub struct PlayabilityDiag {
 
 impl PlayabilityDiag {
     pub fn describe(&self, client_key: &str) -> String {
+        let reason: String = self.reason.chars().take(120).collect();
         format!(
-            "client {client_key} playabilityStatus={} reason={:?} errorScreen={} visitorData={}",
+            "client {client_key} status={} reason={reason:?}",
             if self.status.is_empty() { "<missing>" } else { &self.status },
-            self.reason,
-            self.error_screen.as_deref().unwrap_or("<none>"),
-            self.visitor_data.as_deref().unwrap_or("<none>")
         )
     }
 }
@@ -532,7 +526,7 @@ pub fn classify_playability(client_key: &str, diag: &PlayabilityDiag, http_statu
     if auth {
         return ExtractError::AuthRequired { site: "youtube", detail };
     }
-    if hay.contains("private video") || hay.contains("video unavailable") || hay.contains("does not exist") || hay.contains("removed") {
+    if hay.contains("private video") || hay.contains("video unavailable") || hay.contains("video is unavailable") || hay.contains("this video is unavailable") || hay.contains("does not exist") || hay.contains("removed") {
         return ExtractError::NotFound(detail);
     }
     ExtractError::RuleOutdated { site: "youtube", detail }
@@ -635,9 +629,6 @@ pub fn parse_innertube_player(data: &Value, video_id: &str, client_key: &str) ->
         .map(|s| s.to_string());
 
     let mut warnings = vec![format!("extracted via InnerTube client {client_key}")];
-    if let Some(v) = &diag.visitor_data {
-        warnings.push(format!("response visitorData={v}"));
-    }
     let mut streams = Vec::new();
     if let Some(sd) = data.get("streamingData") {
         if let Some(formats) = sd.get("formats").and_then(|f| f.as_array()) {
@@ -738,8 +729,8 @@ mod tests {
             ExtractError::BotCheck { detail, .. } => {
                 assert!(detail.contains("LOGIN_REQUIRED"), "{detail}");
                 assert!(detail.contains("not a bot"), "{detail}");
-                assert!(detail.contains("playerErrorMessageRenderer"), "{detail}");
-                assert!(detail.contains("Cgt0ZXN0dmlzaXRvcg"), "{detail}");
+                assert!(!detail.contains("Cgt0ZXN0dmlzaXRvcg"), "{detail}");
+                assert!(!detail.contains("visitorData"), "{detail}");
             }
             other => panic!("expected BotCheck, got {other}"),
         }
@@ -748,6 +739,8 @@ mod tests {
     fn auth_and_rule_classified() {
         let auth: Value = serde_json::json!({"playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": "Sign in to view this video"}});
         assert!(matches!(parse_innertube_player(&auth, "jNQXAC9IVRw", "WEB").unwrap_err(), ExtractError::AuthRequired { .. }));
+        let unavail: Value = serde_json::json!({"playabilityStatus": {"status": "ERROR", "reason": "This video is unavailable"}});
+        assert!(matches!(parse_innertube_player(&unavail, "KSg0prnUdul", "ANDROID").unwrap_err(), ExtractError::NotFound(_)));
         let rule: Value = serde_json::json!({"playabilityStatus": {"status": "UNPLAYABLE", "reason": "Playback on other websites has been disabled"}});
         assert!(matches!(parse_innertube_player(&rule, "jNQXAC9IVRw", "WEB").unwrap_err(), ExtractError::RuleOutdated { .. }));
     }

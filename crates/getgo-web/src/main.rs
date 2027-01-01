@@ -231,17 +231,34 @@ fn serve_file(state: &Arc<State>, id: u64) -> (u16, &'static str, Vec<u8>) {
     }
 }
 
+
+/// تنقية دفاعية: أي بيانات جلسة داخلية ما توصلش للواجهة العامة أبدًا.
+fn public_text(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(pos) = rest.find("visitorData") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + "visitorData".len()..];
+        let after = after.strip_prefix('=').or_else(|| after.strip_prefix(':')).unwrap_or(after);
+        let skip = after.find(|c: char| c.is_whitespace() || c == '|' || c == ';').unwrap_or(after.len());
+        out.push_str("[session]");
+        rest = &after[skip..];
+    }
+    out.push_str(rest);
+    out.chars().take(500).collect()
+}
+
 fn extract_info(url: &str, quality: &str) -> Result<MediaInfo, String> {
     let cap = quality_cap(quality);
     let ctx = make_ctx(Some(cap.unwrap_or(2160).min(2160)))?;
-    ExtractorRegistry::new().extract(url, &ctx).map_err(|e| e.to_string())
+    ExtractorRegistry::new().extract(url, &ctx).map_err(|e| public_text(&e.to_string()))
 }
 
 fn info_json(info: &MediaInfo) -> serde_json::Value {
     serde_json::json!({
         "id": info.id, "site": info.site, "title": info.title,
         "duration_secs": info.duration_secs, "thumbnail": info.thumbnail,
-        "max_height": info.max_height(), "warnings": info.warnings,
+        "max_height": info.max_height(), "warnings": info.warnings.iter().map(|w| public_text(w)).collect::<Vec<_>>(),
         "best_pair": info.best_pair().map(|(v, a)| serde_json::json!({
             "video": v.stream_id, "video_height": v.height, "vcodec": v.vcodec,
             "audio": a.stream_id, "audio_kbps": a.bitrate_kbps, "acodec": a.acodec,
@@ -260,7 +277,7 @@ fn update_job(state: &Arc<State>, id: u64, f: impl FnOnce(&mut Job)) {
 
 fn run_job(state: &Arc<State>, id: u64, url: String, quality: String) {
     let fail = |state: &Arc<State>, msg: String| update_job(state, id, |j| {
-        j.status = "failed".into(); j.message = msg;
+        j.status = "failed".into(); j.message = public_text(&msg);
     });
     update_job(state, id, |j| { j.status = "extracting".into(); j.message = "نستخرج معلومات الفيديو".into(); });
     let cap = quality_cap(&quality);
