@@ -1,0 +1,170 @@
+{
+    "min_engine_version": "0.1.0",
+    "resilience": {
+        "base_backoff_ms": 400,
+        "botcheck_cooldown_secs": 900,
+        "canary_urls": {
+            "facebook": "https://www.facebook.com/watch/?v=10153231379946729",
+            "instagram": "https://www.instagram.com/reel/Dg0iHhQK_Q9/",
+            "pinterest": "https://www.pinterest.com/pin/689473024221439055/",
+            "tiktok": "https://www.tiktok.com/@tiktok/video/7106594312292453675",
+            "youtube": "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+        },
+        "max_attempts_per_strategy": 3,
+        "max_backoff_ms": 8000,
+        "max_botcheck_strategies": 2,
+        "min_interval_ms_per_site": 350,
+        "ratelimit_cooldown_secs": 300,
+        "timeout_secs": 30
+    },
+    "rules_revision": "2027.01.01-4",
+    "schema_version": 1,
+    "sites": {
+        "facebook": {
+            "enabled": true,
+            "headers": {
+                "Accept-Language": "en-US,en;q=0.9"
+            },
+            "hosts": [
+                "facebook.com",
+                "www.facebook.com",
+                "m.facebook.com",
+                "fb.watch"
+            ],
+            "strategies": [
+                "page_json",
+                "embed"
+            ]
+        },
+        "instagram": {
+            "enabled": true,
+            "headers": {
+                "Accept-Language": "en-US,en;q=0.9"
+            },
+            "hosts": [
+                "instagram.com",
+                "www.instagram.com"
+            ],
+            "strategies": [
+                "page_json",
+                "embed"
+            ]
+        },
+        "pinterest": {
+            "enabled": true,
+            "headers": {
+                "Accept-Language": "en-US,en;q=0.9"
+            },
+            "hosts": [
+                "pinterest.com",
+                "www.pinterest.com",
+                "pin.it"
+            ],
+            "html_json_script_id": "__PWS_DATA__",
+            "json_paths": {
+                "preferred_variants": [
+                    "V_720P",
+                    "V_HLSV4",
+                    "V_HLSV3_MOBILE"
+                ],
+                "video_list": [
+                    "props.initialReduxState.pins.{id}.videos.video_list",
+                    "props.initialReduxState.pins.{id}.story_pin_data.pages.0.blocks.0.video.video_list"
+                ]
+            },
+            "strategies": [
+                "page_json",
+                "og_video"
+            ]
+        },
+        "tiktok": {
+            "enabled": true,
+            "headers": {
+                "Accept-Language": "en-US,en;q=0.9"
+            },
+            "hosts": [
+                "tiktok.com",
+                "www.tiktok.com",
+                "vm.tiktok.com",
+                "vt.tiktok.com",
+                "m.tiktok.com"
+            ],
+            "strategies": [
+                "page_json",
+                "og_video"
+            ]
+        },
+        "youtube": {
+            "client_priority": [
+                "ANDROID",
+                "IOS",
+                "TVHTML5",
+                "WEB",
+                "ANDROID_VR"
+            ],
+            "clients": {
+                "ANDROID": {
+                    "client_name": "ANDROID",
+                    "client_name_id": 3,
+                    "client_version": "20.10.38",
+                    "requires_js_nsig": false,
+                    "requires_po_token": false,
+                    "user_agent": "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"
+                },
+                "ANDROID_VR": {
+                    "client_name": "ANDROID_VR",
+                    "client_name_id": 28,
+                    "client_version": "1.60.19",
+                    "requires_js_nsig": false,
+                    "requires_po_token": false,
+                    "user_agent": "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+                },
+                "IOS": {
+                    "client_name": "IOS",
+                    "client_name_id": 5,
+                    "client_version": "20.10.4",
+                    "requires_js_nsig": false,
+                    "requires_po_token": true,
+                    "user_agent": "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+                },
+                "TVHTML5": {
+                    "client_name": "TVHTML5",
+                    "client_name_id": 7,
+                    "client_version": "7.20250205.16.00",
+                    "requires_js_nsig": true,
+                    "requires_po_token": false,
+                    "user_agent": "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.5) AppleWebkit/537.36 (KHTML, like Gecko) SamsungBrowser/4.0 Chrome/87.0.4280.88 TV Safari/537.36"
+                },
+                "WEB": {
+                    "client_name": "WEB",
+                    "client_name_id": 1,
+                    "client_version": "2.20261201.01.00",
+                    "requires_js_nsig": true,
+                    "requires_po_token": true,
+                    "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                }
+            },
+            "enabled": true,
+            "hosts": [
+                "youtube.com",
+                "www.youtube.com",
+                "m.youtube.com",
+                "youtu.be"
+            ],
+            "innertube_endpoint": "https://www.youtube.com/youtubei/v1/player",
+            "js_patterns": {
+                "nsig_func_hints": [
+                    "\\.get\\(\"n\"\\)\\)&&\\(b=([a-zA-Z0-9$]+)(?:\\[(\\d+)\\])?\\(b\\)"
+                ],
+                "player_js_url": "\"jsUrl\":\"([^\"]+base\\.js)\""
+            },
+            "strategies": [
+                "ANDROID",
+                "IOS",
+                "TVHTML5",
+                "WEB",
+                "ANDROID_VR"
+            ]
+        }
+    }
+}

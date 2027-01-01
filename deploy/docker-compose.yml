@@ -1,0 +1,12 @@
+services:
+  getgo-web:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    # افتراضيًا محلي فقط؛ للنشر العام حط reverse proxy (Caddy/Nginx) + HTTPS قدامو
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - ./downloads:/app/downloads
+      - ./cache:/app/cache
+    restart: unless-stopped

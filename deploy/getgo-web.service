@@ -1,0 +1,23 @@
+[Unit]
+Description=GetGo web (Rust engine, public links only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=getgo
+WorkingDirectory=/opt/getgo-rs
+Environment=HOST=127.0.0.1
+Environment=PORT=8787
+Environment=GETGO_DOWNLOADS=/opt/getgo-rs/downloads
+Environment=GETGO_RULES_CACHE=/opt/getgo-rs/cache/rules.v1.json
+ExecStart=/opt/getgo-rs/target/release/getgo-web
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/getgo-rs/downloads /opt/getgo-rs/cache
+
+[Install]
+WantedBy=multi-user.target

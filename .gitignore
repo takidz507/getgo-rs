@@ -1,0 +1,6 @@
+/target
+/downloads
+/cache
+*.part
+*.log
+.env

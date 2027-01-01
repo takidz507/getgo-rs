@@ -1,0 +1,11 @@
+[package]
+name = "getgo-extractors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+getgo-core = { path = "../getgo-core" }
+getgo-net = { path = "../getgo-net" }
+getgo-rules = { path = "../getgo-rules" }

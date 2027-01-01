@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GetGo</title>
+<script>
+  // الوضع الليلي: ?theme=dark|light يغلب، بعده اختيار المستخدم المحفوظ، بعده نظام الجهاز.
+  (function(){
+    var q = new URLSearchParams(location.search).get("theme");
+    var saved = null;
+    try{ saved = localStorage.getItem("getgo-theme"); }catch(e){}
+    var theme = (q === "dark" || q === "light") ? q : saved;
+    if(theme) document.documentElement.dataset.theme = theme;
+    var lq = new URLSearchParams(location.search).get("lang");
+    var lsaved = null;
+    try{ lsaved = localStorage.getItem("getgo-lang"); }catch(e){}
+    var lang = (lq === "ar" || lq === "en") ? lq : (lsaved === "ar" ? "ar" : "en");
+    document.documentElement.lang = lang;
+    document.documentElement.dir = lang === "ar" ? "rtl" : "ltr";
+    document.documentElement.dataset.lang = lang;
+  })();
+</script>
+<style>
+  /* نفس هوية تطبيق GetGo الحقيقي (~/workspace/getgo):
+     bg_light #FDF6EC ورقي دافئ، accent #3A9AD9، تدرج الأزرار #5AB8E8 -> #2B7FC4،
+     بطاقات بيضاء زجاجية radius 24، أزرار pill radius 28، زر Download دائري كبير،
+     أوزان خط عادية فقط بلا bold ثقيل. */
+  :root{
+    --bg:#FDF6EC; --card:rgba(255,255,255,.82); --card-line:rgba(255,255,255,.6);
+    --text:#1B1B1B; --muted:#6f6a61; --accent:#3A9AD9;
+    --grad:linear-gradient(135deg,#5AB8E8,#2B7FC4);
+    --chip:#E8F2FA; --input:transparent; --danger:#b3261e;
+  }
+  @media (prefers-color-scheme: dark){
+    :root:not([data-theme="light"]){
+      --bg:#1B1B1B; --card:rgba(62,62,62,.45); --card-line:rgba(255,255,255,.18);
+      --text:#F2F2F2; --muted:#a8a8a8; --accent:#5AB0E6; --chip:#26313c;
+    }
+  }
+  :root[data-theme="dark"]{
+    --bg:#1B1B1B; --card:rgba(62,62,62,.45); --card-line:rgba(255,255,255,.18);
+    --text:#F2F2F2; --muted:#a8a8a8; --accent:#5AB0E6; --chip:#26313c;
+  }
+  *{box-sizing:border-box}
+  html{-webkit-text-size-adjust:100%}
+  body{margin:0;background:var(--bg);color:var(--text);overflow-x:hidden;
+    font-family:system-ui,"Segoe UI",Roboto,Tahoma,Arial,sans-serif;font-weight:400}
+  img,svg{max-width:100%}
+  .wrap{width:100%;max-width:1180px;margin:0 auto;padding:0 28px 56px}
+  header{display:flex;align-items:center;gap:10px;padding:18px 0;border-bottom:1px solid var(--card-line);margin-bottom:34px}
+  nav{display:flex;gap:26px;font-size:15px}
+  nav a{color:var(--muted);text-decoration:none;padding-bottom:6px;border-bottom:4px solid transparent}
+  nav a:hover{color:var(--accent)}
+  nav a.active{color:var(--text);border-bottom:4px solid #3A9AD9}
+  #themeBtn,#langBtn{background:transparent;color:var(--muted);border:1px solid var(--card-line);
+    border-radius:28px;padding:8px 16px;font-size:14px}
+  #themeBtn:hover,#langBtn:hover{color:var(--accent);border-color:var(--accent)}
+  .layout{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(300px,.85fr);gap:22px;align-items:start}
+  .hero h2{font-size:30px;font-weight:400;line-height:1.45;margin:6px 0 10px}
+  .hero p{color:var(--muted);font-size:16px;line-height:1.85;margin:0 0 22px;max-width:560px}
+  .side h3{font-size:16px;font-weight:400;margin:2px 0 12px}
+  .side .rowline{display:flex;justify-content:space-between;gap:14px;padding:9px 0;border-bottom:1px solid var(--card-line);font-size:14.5px}
+  .side .rowline span{color:var(--muted)}
+  .jobs-head{display:flex;align-items:center;justify-content:space-between;margin-top:36px}
+  header svg{width:36px;height:36px;flex:none}
+  h1{font-size:24px;font-weight:400;margin:0;flex:1}
+  .card{background:var(--card);border:1px solid var(--card-line);border-radius:24px;padding:12px}
+  .paste-row{display:flex;align-items:center;gap:10px}
+  input[type=url]{flex:1;min-width:0;background:var(--input);border:0;outline:none;
+    color:var(--text);font-size:15px;padding:10px 6px;direction:ltr;text-align:left}
+  input[type=url]::placeholder{color:var(--muted)}
+  button{font-family:inherit;font-weight:400;cursor:pointer;border:0}
+  .pill{background:var(--grad);color:#fff;border:1px solid rgba(255,255,255,.4);
+    border-radius:28px;padding:10px 22px;font-size:15px}
+  .pill:disabled{opacity:.55;cursor:wait}
+  .modes{display:flex;justify-content:center;gap:28px;padding-top:16px;font-size:15px}
+  .modes label{display:flex;align-items:center;gap:7px;cursor:pointer}
+  input[type=radio]{accent-color:var(--accent);width:18px;height:18px}
+  .quality{display:flex;align-items:center;gap:8px;padding-top:10px;font-size:14px}
+  select{background:transparent;color:var(--text);border:1px solid var(--card-line);
+    border-radius:10px;padding:7px 10px;font-size:14px;font-family:inherit}
+  select option{color:#1B1B1B}
+  .download-zone{display:flex;align-items:center;gap:16px;padding:22px 0 4px;flex-wrap:wrap}
+  #dlBtn{min-width:220px;height:56px;border-radius:28px;background:var(--grad);color:#fff;
+    border:1px solid rgba(255,255,255,.4);font-size:18px;font-weight:400;padding:0 34px;
+    box-shadow:0 8px 22px rgba(58,154,217,.30);transition:transform .15s}
+  #dlBtn:active{transform:scale(1.03)}
+  #dlBtn:disabled{opacity:.55;cursor:wait}
+  .ghost{background:transparent;color:var(--accent);font-size:15px;padding:8px 14px}
+  #result{display:none;margin-top:6px}
+  .title{font-size:16px;line-height:1.6}
+  .meta{color:var(--muted);font-size:13.5px;line-height:1.8;margin:4px 0 10px}
+  #result{overflow:hidden}
+  .title,.meta,.err,.small{overflow-wrap:anywhere}
+  table{display:block;width:100%;max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;
+    border-collapse:collapse;font-size:13px;direction:ltr;white-space:nowrap}
+  th,td{padding:7px 8px;border-bottom:1px solid var(--card-line);text-align:left;font-weight:400}
+  th{color:var(--muted)}
+  .err{color:var(--danger);line-height:1.8;white-space:pre-wrap;font-size:14.5px}
+  h2{font-size:19px;font-weight:400;margin:0}
+  #jobs{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));gap:12px;margin-top:12px}
+  .job{background:var(--card);border:1px solid var(--card-line);border-radius:24px;
+    padding:14px 16px}
+  .job .top{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:15px}
+  .badge{color:var(--muted);font-size:13px}
+  .badge.done{color:var(--accent)}
+  .badge.failed{color:var(--danger)}
+  .bar{height:5px;background:var(--chip);border-radius:99px;overflow:hidden;margin:11px 0 7px}
+  .bar i{display:block;height:100%;width:0;background:var(--accent);transition:width .4s}
+  .small{color:var(--muted);font-size:13.5px;line-height:1.75}
+  a.dl{display:inline-block;margin-top:9px;background:var(--grad);color:#fff;text-decoration:none;
+    border:1px solid rgba(255,255,255,.4);border-radius:28px;padding:9px 22px;font-size:15px}
+  .sites{color:var(--muted);font-size:13px;margin-top:26px;line-height:1.9;border-top:1px solid var(--card-line);padding-top:16px}
+
+
+  /* Modern refresh: shorter, cleaner, same GetGo identity */
+  body{letter-spacing:-.01em}
+  header{position:sticky;top:0;z-index:10;backdrop-filter:blur(14px);background:color-mix(in srgb,var(--bg) 82%,transparent)}
+  .hero h2{font-size:clamp(34px,5vw,54px);font-weight:650;line-height:1.08;letter-spacing:-.04em;margin:28px 0 12px}
+  .hero p{font-size:15px;line-height:1.5;margin-bottom:26px}
+  .card,.job{border-radius:20px;box-shadow:0 12px 36px rgba(0,0,0,.08)}
+  .card{padding:14px}
+  input[type=url]{font-size:16px;padding:14px 8px}
+  .pill,#dlBtn,a.dl{font-weight:600}
+  .modes{justify-content:flex-start;background:var(--chip);border-radius:999px;padding:5px;width:max-content;max-width:100%;gap:4px;margin-top:16px}
+  .modes label{padding:8px 16px;border-radius:999px}
+  .modes label:has(input:checked){background:var(--card);box-shadow:0 2px 10px rgba(0,0,0,.10)}
+  .modes input{position:absolute;opacity:0;pointer-events:none}
+  .quality{padding-top:16px}
+  select{border-radius:999px;padding:9px 14px;background:var(--card)}
+  #dlBtn{height:52px;min-width:190px;box-shadow:0 10px 26px rgba(58,154,217,.28)}
+  button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid rgba(58,154,217,.45);outline-offset:2px}
+  .side h3{font-weight:650}
+  .side .rowline b{font-weight:600}
+  .sites{border-top:0;text-align:center;padding-top:8px}
+
+  /* عناصر المتصفح الافتراضية بستايل GetGo — بلا مظهر خام */
+  :root{color-scheme:light;--field:#fff;--field-line:rgba(27,27,27,.14);
+    --ring:0 0 0 3px rgba(58,154,217,.35);--scroll:rgba(27,27,27,.28)}
+  @media (prefers-color-scheme: dark){
+    :root:not([data-theme="light"]){color-scheme:dark;--field:#262626;
+      --field-line:rgba(255,255,255,.16);--scroll:rgba(255,255,255,.28)}
+  }
+  :root[data-theme="dark"]{color-scheme:dark;--field:#262626;
+    --field-line:rgba(255,255,255,.16);--scroll:rgba(255,255,255,.28)}
+  *{-webkit-tap-highlight-color:transparent}
+  ::selection{background:rgba(58,154,217,.35)}
+  html{scrollbar-width:thin;scrollbar-color:var(--scroll) transparent}
+  ::-webkit-scrollbar{width:10px;height:10px}
+  ::-webkit-scrollbar-track{background:transparent}
+  ::-webkit-scrollbar-thumb{background:var(--scroll);border-radius:99px;
+    border:3px solid var(--bg)}
+  ::-webkit-scrollbar-thumb:hover{background:var(--accent)}
+  table{scrollbar-width:thin;scrollbar-color:var(--scroll) transparent}
+  table::-webkit-scrollbar{height:8px}
+  table::-webkit-scrollbar-thumb{border:2px solid transparent;background-clip:padding-box}
+  button,a,select,input{-webkit-appearance:none;appearance:none}
+  button{transition:background .15s,color .15s,border-color .15s,transform .1s,box-shadow .15s}
+  button:active{transform:scale(.97)}
+  #themeBtn,#langBtn{background:var(--field);color:var(--text);
+    border:1px solid var(--field-line);min-height:40px;font-weight:550;
+    box-shadow:0 2px 10px rgba(0,0,0,.06)}
+  #themeBtn:hover,#langBtn:hover{color:var(--accent);border-color:var(--accent)}
+  .ghost{border-radius:999px}
+  .ghost:hover{background:var(--chip)}
+  .card:has(.paste-row:focus-within){border-color:var(--accent);box-shadow:var(--ring)}
+  input[type=url]{caret-color:var(--accent);border-radius:12px}
+  input[type=url]:focus-visible{outline:none;box-shadow:none}
+  input[type=url]:-webkit-autofill{-webkit-text-fill-color:var(--text);
+    -webkit-box-shadow:0 0 0 60px var(--field) inset;transition:background-color 9999s}
+  select{background-color:var(--field);color:var(--text);
+    border:1px solid var(--field-line);font-weight:550;cursor:pointer;
+    padding:10px 38px 10px 16px;min-height:44px;
+    background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5 6 6.5 11 1.5' fill='none' stroke='%233A9AD9' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    background-repeat:no-repeat;background-position:right 15px center;background-size:12px 8px;
+    box-shadow:0 2px 10px rgba(0,0,0,.06);transition:border-color .15s,box-shadow .15s}
+  [dir="rtl"] select{padding:10px 16px 10px 38px;background-position:left 15px center}
+  select:hover{border-color:var(--accent)}
+  select option{background:var(--field);color:var(--text)}
+  select option:checked{background:var(--chip);color:var(--text)}
+  .modes label{transition:background .15s,box-shadow .15s}
+  .modes label:focus-within{box-shadow:var(--ring)}
+  button:focus-visible,a:focus-visible,select:focus-visible{
+    outline:none;box-shadow:var(--ring)}
+  nav a{border-radius:6px 6px 0 0}
+  @media (prefers-reduced-motion: reduce){
+    button,.modes label,select{transition:none}
+    button:active{transform:none}
+  }
+
+  /* Responsive: desktop / tablet / mobile — بلا قص ولا تداخل */
+  @media(max-width:1100px){
+    .wrap{padding-inline:22px}
+    .layout{grid-template-columns:minmax(0,1.35fr) minmax(270px,.8fr);gap:18px}
+  }
+  @media(max-width:900px){
+    .wrap{padding:0 18px 48px}
+    .layout{grid-template-columns:minmax(0,1fr)}
+    header{flex-wrap:wrap;margin-bottom:26px}
+    nav{order:3;flex-basis:100%;gap:20px;overflow-x:auto;white-space:nowrap;
+      padding-top:4px;scrollbar-width:none}
+    nav::-webkit-scrollbar{display:none}
+    .side{order:2}
+  }
+  @media(max-width:640px){
+    .wrap{padding:0 14px 40px}
+    header{gap:8px;padding:14px 0;margin-bottom:22px}
+    header svg{width:32px;height:32px}
+    h1{font-size:22px}
+    #themeBtn,#langBtn{min-height:40px;padding:8px 14px}
+    nav{gap:18px;font-size:14.5px}
+    .hero h2{font-size:25px;line-height:1.5}
+    .hero p{font-size:15px;line-height:1.8;margin-bottom:18px}
+    .card{border-radius:20px;padding:10px}
+    .paste-row{gap:8px}
+    input[type=url]{font-size:16px;padding:11px 4px} /* 16px يمنع zoom تلقائي في iOS */
+    .pill{min-height:44px;padding:10px 18px;flex:none}
+    .modes{display:grid;grid-template-columns:1fr 1fr;width:100%;gap:4px;padding:5px;margin-top:14px}
+    .modes label{min-height:48px;justify-content:center;text-align:center;white-space:nowrap;padding:10px 8px}
+    .quality{flex-wrap:wrap;padding-top:4px}
+    .quality select{flex:1;min-width:150px;min-height:44px}
+    .download-zone{flex-direction:column;align-items:stretch;gap:6px;padding-top:18px}
+    #dlBtn{width:100%;min-width:0;height:54px}
+    .ghost{min-height:44px}
+    .side .rowline{flex-wrap:wrap}
+    .jobs-head{margin-top:28px}
+    #jobs{grid-template-columns:minmax(0,1fr)}
+    .job{border-radius:20px;padding:13px 14px}
+    .job .top{flex-direction:column;gap:4px}
+    a.dl{display:block;text-align:center;min-height:44px;line-height:24px}
+    .sites{font-size:12.5px}
+  }
+  @media(max-width:380px){
+    .wrap{padding-inline:10px}
+    .hero h2{font-size:23px}
+    .pill{padding-inline:14px}
+    .modes{gap:4px;font-size:14.5px}
+    th,td{padding:6px}
+  }
+  @media(max-height:500px) and (orientation:landscape){
+    header{padding:10px 0;margin-bottom:16px}
+    .hero h2{font-size:24px}
+    .hero p{margin-bottom:14px}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <!-- نفس أيقونة التطبيق: دائرة زرقاء #3A9AD9 وسهم أبيض -->
+    <svg viewBox="0 0 48 48" aria-hidden="true">
+      <circle cx="24" cy="24" r="22" fill="#3A9AD9"/>
+      <path d="M24 10v18M14 24l10 10 10-10" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <h1>GetGo</h1>
+    <nav>
+      <a href="#download" class="active" data-i18n="navDownload">Download</a>
+      <a href="#jobs-section" data-i18n="navJobs">Recent downloads</a>
+      <a href="/api/health" data-i18n="navEngine">Engine status</a>
+    </nav>
+    <button id="langBtn" type="button">العربية</button>
+    <button id="themeBtn" type="button">Dark</button>
+  </header>
+
+  <div class="layout" id="download">
+  <main>
+    <div class="hero">
+      <h2 data-i18n="heroTitle">Download any video link</h2>
+      <p data-i18n="heroText">YouTube · TikTok · Pinterest · Facebook · Instagram</p>
+    </div>
+
+  <section class="card">
+    <div class="paste-row">
+      <input id="url" type="url" placeholder="Paste link here" autocomplete="off">
+      <button class="pill" id="pasteBtn" type="button" data-i18n="paste">Paste</button>
+    </div>
+  </section>
+
+  <div class="modes">
+    <label><input type="radio" name="mode" value="video" checked> <span data-i18n="video">Video</span></label>
+    <label><input type="radio" name="mode" value="audio"> <span data-i18n="audioOnly">Audio only</span></label>
+  </div>
+
+  <div class="quality">
+    <span data-i18n="quality">Quality:</span>
+    <select id="quality" aria-label="Quality">
+      <option value="best" data-i18n="bestQuality">Best quality</option>
+      <option value="2160">2160p</option>
+      <option value="1440">1440p</option>
+      <option value="1080" selected>1080p</option>
+      <option value="720">720p</option>
+      <option value="480">480p</option>
+      <option value="360">360p</option>
+    </select>
+  </div>
+
+  <div class="download-zone">
+    <button id="dlBtn" type="button">Download</button>
+    <button class="ghost" id="infoBtn" type="button" data-i18n="checkLink">Check link</button>
+  </div>
+
+  <section class="card" id="result"></section>
+  </main>
+
+  <aside class="card side">
+    <h3 data-i18n="supported">Supported sites</h3>
+    <div class="rowline"><span>YouTube</span><b data-i18n="upTo2160">Up to 2160p</b></div>
+    <div class="rowline"><span>Pinterest</span><b>MP4 + HLS</b></div>
+    <div class="rowline"><span>TikTok</span><b data-i18n="upTo1920">Up to 1920p</b></div>
+    <div class="rowline"><span>Facebook</span><b data-i18n="publicLinks">Public links</b></div>
+    <div class="rowline"><span>Instagram</span><b data-i18n="publicLinks">Public links</b></div>
+    <h3 style="margin-top:20px" data-i18n="howTitle">How it works</h3>
+    <p class="small" id="howSteps"></p>
+    <p class="small" id="publicNote"></p>
+  </aside>
+  </div>
+
+  <div class="jobs-head" id="jobs-section"><h2 data-i18n="recent">Recent downloads</h2></div>
+  <div id="jobs"><p class="small" id="jobsEmpty"></p></div>
+
+  <p class="sites" id="footerNote"></p>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const I18N = {
+  en: {
+    navDownload:"Download", navJobs:"Recent downloads", navEngine:"Engine status",
+    heroTitle:"Download any video link",
+    heroText:"YouTube · TikTok · Pinterest · Facebook · Instagram",
+    paste:"Paste", video:"Video", audioOnly:"Audio only", quality:"Quality:", bestQuality:"Best quality",
+    checkLink:"Check link", supported:"Supported sites", upTo2160:"Up to 2160p", upTo1920:"Up to 1920p",
+    publicLinks:"Public links", howTitle:"How it works", recent:"Recent downloads",
+    placeholder:"Paste link here", dark:"Dark", light:"Light", langBtn:"العربية",
+    howSteps:"Paste a link. Choose quality. Download.",
+    publicNote:"Public links only.",
+    jobsEmpty:"No downloads yet.",
+    footer:"GetGo · Rust engine",
+    pasteFirst:"Paste a link first.", checking:"Checking the link…",
+    bestPair:(h,k,c)=>`Best combination: ${h}p video + ${k} kbps audio → one merged .${c} file`,
+    singleFile:"The download will be a single file.",
+    maxQuality:(site,h,n)=>`${site} · Highest quality ${h}p · ${n} streams`,
+    connFail:"Could not connect to the local engine.", downloadFile:"Download file", bytes:"bytes",
+    status:{queued:"Queued",extracting:"Extracting",downloading:"Downloading",muxing:"Merging audio",done:"Completed",failed:"Failed"}
+  },
+  ar: {
+    navDownload:"تحميل", navJobs:"التحميلات الأخيرة", navEngine:"حالة المحرك",
+    heroTitle:"حمّل أي رابط فيديو",
+    heroText:"YouTube · TikTok · Pinterest · Facebook · Instagram",
+    paste:"لصق", video:"فيديو", audioOnly:"صوت فقط", quality:"الجودة:", bestQuality:"أفضل جودة",
+    checkLink:"فحص الرابط", supported:"المواقع المدعومة", upTo2160:"حتى 2160p", upTo1920:"حتى 1920p",
+    publicLinks:"روابط عامة", howTitle:"طريقة الاستخدام", recent:"التحميلات الأخيرة",
+    placeholder:"الصق الرابط هنا", dark:"ليلي", light:"نهاري", langBtn:"English",
+    howSteps:"الصق الرابط. اختر الجودة. حمّل.",
+    publicNote:"الروابط العامة فقط.",
+    jobsEmpty:"لا توجد تحميلات بعد.",
+    footer:"GetGo · محرك Rust",
+    pasteFirst:"الصق رابطًا أولًا.", checking:"جارٍ فحص الرابط…",
+    bestPair:(h,k,c)=>`أفضل تركيبة: فيديو ${h}p + صوت ${k} kbps ← ملف .${c} مدموج واحد`,
+    singleFile:"سيكون التحميل في ملف واحد.",
+    maxQuality:(site,h,n)=>`${site} · أعلى جودة ${h}p · ${n} stream`,
+    connFail:"تعذّر الاتصال بالمحرك المحلي.", downloadFile:"تنزيل الملف", bytes:"بايت",
+    status:{queued:"في الانتظار",extracting:"جارٍ الاستخراج",downloading:"جارٍ التحميل",muxing:"جارٍ دمج الصوت",done:"اكتمل",failed:"فشل"}
+  }
+};
+let LANG = document.documentElement.dataset.lang === "ar" ? "ar" : "en";
+const t = () => I18N[LANG];
+function applyLang(lang){
+  LANG = lang === "ar" ? "ar" : "en";
+  document.documentElement.lang = LANG;
+  document.documentElement.dir = LANG === "ar" ? "rtl" : "ltr";
+  document.documentElement.dataset.lang = LANG;
+  try{ localStorage.setItem("getgo-lang", LANG); }catch(e){}
+  document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t()[el.dataset.i18n]; });
+  $("url").placeholder = t().placeholder;
+  $("quality").setAttribute("aria-label", t().quality.replace(":",""));
+  $("howSteps").innerHTML = t().howSteps;
+  $("publicNote").textContent = t().publicNote;
+  const empty = $("jobsEmpty"); if(empty) empty.innerHTML = t().jobsEmpty;
+  $("footerNote").textContent = t().footer;
+  $("langBtn").textContent = t().langBtn;
+  syncThemeBtn();
+}
+
+function isDark(){
+  const t = document.documentElement.dataset.theme;
+  return t ? t === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+}
+function syncThemeBtn(){ $("themeBtn").textContent = isDark() ? t().light : t().dark; }
+$("themeBtn").onclick = () => {
+  const next = isDark() ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  try{ localStorage.setItem("getgo-theme", next); }catch(e){}
+  syncThemeBtn();
+};
+applyLang(LANG);
+$("langBtn").onclick = () => { applyLang(LANG === "ar" ? "en" : "ar"); refreshJobs(); };
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function payload(){
+  const mode = document.querySelector('input[name=mode]:checked').value;
+  return {url: $("url").value.trim(), quality: mode === "audio" ? "audio" : $("quality").value};
+}
+async function post(path, body){
+  const r = await fetch(path, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+  return r.json();
+}
+$("pasteBtn").onclick = async () => {
+  try{ $("url").value = (await navigator.clipboard.readText()).trim(); $("url").focus(); }
+  catch(e){ $("url").focus(); }
+};
+$("infoBtn").onclick = async () => {
+  const box = $("result"); box.style.display = "block";
+  if(!payload().url){ box.innerHTML = '<p class="err">'+t().pasteFirst+'</p>'; return; }
+  $("infoBtn").disabled = true;
+  box.innerHTML = '<p class="small">'+t().checking+'</p>';
+  try{
+    const d = await post("/api/info", payload());
+    if(d.error){ box.innerHTML = '<p class="err">'+esc(d.error)+'</p>'; return; }
+    const rows = (d.streams||[]).map(s =>
+      `<tr><td>${esc(s.id)}</td><td>${esc(s.kind)}</td><td>${s.width?esc(s.width)+"x"+esc(s.height):"-"}</td>`+
+      `<td>${esc(s.vcodec||"-")}</td><td>${esc(s.acodec||"-")}</td><td>${esc(s.kbps||0)} kbps</td></tr>`).join("");
+    const pair = d.best_pair ? t().bestPair(esc(d.best_pair.video_height), esc(d.best_pair.audio_kbps), esc(d.best_pair.container)) : t().singleFile;
+    box.innerHTML =
+      `<div class="title">${esc(d.title)}</div>`+
+      `<div class="meta">${esc(t().maxQuality(d.site, d.max_height, (d.streams||[]).length))}<br>${esc(pair)}</div>`+
+      `<table><thead><tr><th>id</th><th>kind</th><th>resolution</th><th>vcodec</th><th>acodec</th><th>bitrate</th></tr></thead><tbody>${rows}</tbody></table>`+
+      ((d.warnings||[]).length ? `<p class="small">${d.warnings.map(esc).join("<br>")}</p>` : "");
+  }catch(e){ box.innerHTML = '<p class="err">'+t().connFail+'</p>'; }
+  finally{ $("infoBtn").disabled = false; }
+};
+$("dlBtn").onclick = async () => {
+  if(!payload().url){ $("result").style.display="block"; $("result").innerHTML='<p class="err">'+t().pasteFirst+'</p>'; return; }
+  $("dlBtn").disabled = true;
+  try{ await post("/api/jobs", payload()); await refreshJobs(); }
+  finally{ $("dlBtn").disabled = false; }
+};
+
+async function refreshJobs(){
+  try{
+    const d = await (await fetch("/api/jobs")).json();
+    if(!d.jobs.length) return;
+    $("jobs").innerHTML = d.jobs.map(j => {
+      const pct = j.percent ?? (j.status==="done" ? 100 : 0);
+      const dl = j.file_url && j.status==="done"
+        ? `<a class="dl" href="${esc(j.file_url)}" download="${esc(j.file_name||"video")}">${t().downloadFile}</a>` : "";
+      return `<div class="job"><div class="top"><span>${esc(j.title || j.url)}</span>`+
+        `<span class="badge ${esc(j.status)}">${esc(t().status[j.status]||j.status)} · ${esc(j.quality)}</span></div>`+
+        `<div class="bar"><i style="width:${pct}%"></i></div>`+
+        `<div class="small">${esc(j.message)}${j.total ? ` · ${esc(j.downloaded)} / ${esc(j.total)} ${t().bytes} (${pct}%)` : ""}</div>${dl}</div>`;
+    }).join("");
+  }catch(e){ /* المحرك المحلي متوقف؛ نبقي آخر حالة معروضة */ }
+}
+refreshJobs();
+setInterval(refreshJobs, 1500);
+$("url").addEventListener("keydown", e => { if(e.key === "Enter") $("dlBtn").click(); });
+</script>
+</body>
+</html>

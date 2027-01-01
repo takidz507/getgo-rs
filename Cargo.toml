@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/getgo-core",
+    "crates/getgo-rules",
+    "crates/getgo-net",
+    "crates/getgo-extractors",
+    "crates/getgo-postproc",
+    "crates/getgo-ffi",
+    "crates/getgo-cli",
+    "crates/getgo-web",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["rustls", "platform-verifier"] }
