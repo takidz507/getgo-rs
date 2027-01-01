@@ -149,7 +149,7 @@ fn route(method: &str, path: &str, body: &str, state: &Arc<State>, ip: &str) -> 
         ("GET", "/") => (200, "text/html; charset=utf-8", INDEX_HTML.as_bytes().to_vec()),
         ("GET", "/api/health") => json_resp(200, serde_json::json!({
             "ok": true, "engine": "getgo-rs", "version": env!("CARGO_PKG_VERSION"),
-            "sites": ["pinterest", "youtube", "tiktok", "facebook", "instagram"],
+            "sites": ["pinterest", "tiktok", "facebook", "instagram"],
             "zero_ytdlp": true, "zero_python": true })),
         ("POST", "/api/info") => {
             if !rate_ok(state, ip, "info", 20, 60) { return json_resp(429, serde_json::json!({"error":"rate limited"})); }
