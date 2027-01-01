@@ -341,12 +341,74 @@ fn write_json_error(stream: &mut TcpStream, status: u16, message: &str) {
     let _ = stream.write_all(&payload);
 }
 
+/// طلب Range من الزائر: bytes=N- / bytes=N-M / bytes=-N (واحد فقط؛
+/// multi-range أو صيغة خاطئة تُتجاهل ونرجع 200 كاملًا كما يسمح RFC 9110).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RangeReq { None, From(u64), Span(u64, u64), Suffix(u64) }
+
+fn parse_range_req(value: Option<&str>) -> RangeReq {
+    let Some(v) = value else { return RangeReq::None };
+    let Some(spec) = v.trim().strip_prefix("bytes=") else { return RangeReq::None };
+    let spec = spec.trim();
+    if spec.contains(',') { return RangeReq::None; }
+    let Some((a, b)) = spec.split_once('-') else { return RangeReq::None };
+    let (a, b) = (a.trim(), b.trim());
+    match (a.is_empty(), b.is_empty()) {
+        (true, false) => b.parse::<u64>().ok().filter(|n| *n > 0)
+            .map(RangeReq::Suffix).unwrap_or(RangeReq::None),
+        (false, true) => a.parse::<u64>().ok().map(RangeReq::From).unwrap_or(RangeReq::None),
+        (false, false) => match (a.parse::<u64>(), b.parse::<u64>()) {
+            (Ok(start), Ok(end)) if end >= start => RangeReq::Span(start, end),
+            _ => RangeReq::None,
+        },
+        (true, true) => RangeReq::None,
+    }
+}
+
+/// حلّ Range مقابل الحجم الكلي: (start, end_inclusive) أو None إذا خارج النطاق (416).
+fn resolve_range(req: RangeReq, total: u64) -> Option<(u64, u64)> {
+    if total == 0 { return None; }
+    match req {
+        RangeReq::None => Some((0, total - 1)),
+        RangeReq::From(start) if start < total => Some((start, total - 1)),
+        RangeReq::Span(start, end) if start < total => Some((start, end.min(total - 1))),
+        RangeReq::Suffix(n) => Some((total.saturating_sub(n), total - 1)),
+        _ => None,
+    }
+}
+
+fn parse_content_range(value: Option<&str>) -> Option<(u64, u64, Option<u64>)> {
+    // bytes START-END/TOTAL  (TOTAL يقدر يكون *)
+    let v = value?.trim().strip_prefix("bytes ")?;
+    let (span, total) = v.split_once('/')?;
+    let (start, end) = span.split_once('-')?;
+    Some((start.trim().parse().ok()?, end.trim().parse().ok()?,
+        total.trim().parse::<u64>().ok()))
+}
+
+fn write_range_not_satisfiable(stream: &mut TcpStream, total: Option<u64>) {
+    let payload = br#"{"error":"range not satisfiable"}"#;
+    let cr = total.map(|t| format!("Content-Range: bytes */{t}\r\n")).unwrap_or_default();
+    let _ = stream.write_all(format!(
+        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\n{cr}Connection: close\r\nCache-Control: no-store\r\n\r\n",
+        payload.len()).as_bytes());
+    let _ = stream.write_all(payload);
+}
+
 /// Zero-Disk pass-through: بايتات CDN -> الزائر مباشرة، بلا ملف على القرص.
 /// الحد الصريح: bandwidth الـVPS يتحمل التحميل والرفع معًا؛ هذا يوفر قرص
 /// ووقت mux، ماشي bandwidth.
+///
+/// استئناف على مستويين:
+/// 1. الزائر: Range يُحترم دائمًا (206 + Content-Range) حتى لو تجاهله الـCDN
+///    ورجع 200 كاملًا — نتخطى البايتات قبل البداية ونصنع 206 بأنفسنا.
+/// 2. الـCDN: إذا انقطع جسم upstream قبل Content-Length المعلن (عميل بطيء
+///    عبر النفق يخلي CDN يقطع، أو قطع شبكي)، نعاود طلب Range من آخر بايت
+///    وصل للزائر ونكمل في نفس اتصال الزائر، بدل إغلاق ناقص يبان كملف فاسد.
 fn handle_stream(stream: &mut TcpStream, state: &Arc<State>, path: &str,
     headers: &HashMap<String, String>, ip: &str) {
-    if !rate_ok(state, ip, "stream", 10, 600) {
+    // حد أعلى من قبل: استئناف المتصفح طلبات GET جديدة لنفس token الموقّع.
+    if !rate_ok(state, ip, "stream", 30, 600) {
         return write_json_error(stream, 429, "rate limited");
     }
     let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
@@ -386,82 +448,343 @@ fn handle_stream(stream: &mut TcpStream, state: &Arc<State>, path: &str,
     } else {
         HttpClient::with_timeout(getgo_net::DEFAULT_UA, 3600)
     };
-    let range = headers.get("range").cloned();
-    let extra = range.as_ref().map(|value| ("Range", value.clone()));
-    let mut resp = match client.get_validated(&grant.url, &grant.headers, extra) {
-        Ok(resp) => resp,
-        Err(_) => return write_json_error(stream, 502, "upstream stream unavailable"),
+
+    let range_req = parse_range_req(headers.get("range").map(String::as_str));
+    // حالة التسليم: offset مطلق في الملف، وsent بايتات وصلت للزائر فعلًا.
+    let mut start: Option<u64> = match range_req {
+        RangeReq::From(s) | RangeReq::Span(s, _) => Some(s),
+        _ => None, // None أو Suffix: البداية تتحدد من أول رد upstream
     };
-    let status = resp.status().as_u16();
-    if !matches!(status, 200 | 206) {
-        return write_json_error(stream, 502, "upstream stream unavailable");
-    }
-    let content_length = resp.headers().get("content-length")
-        .and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
-    if content_length.map(|len| len > grant.max_bytes).unwrap_or(false) {
-        return write_json_error(stream, 413, "file exceeds streaming size cap");
-    }
-    let content_type = resp.headers().get("content-type")
-        .and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
-    let content_range = resp.headers().get("content-range")
-        .and_then(|v| v.to_str().ok()).map(str::to_string);
-    // Generic: اقرأ prefix وافحص CT+magic قبل إرسال أي header/body للزائر.
-    // Range من offset>0 ما فيهش magic؛ نكتفي بـCT وسائطي لأن grant نفسه
-    // ما تصنعش إلا بعد probe ناجح في GenericExtractor.
-    let mut reader = resp.body_mut().as_reader();
-    let mut prefix = Vec::new();
-    if generic {
-        let range_start = headers.get("range")
-            .and_then(|v| v.strip_prefix("bytes="))
-            .and_then(|v| v.split('-').next())
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(0);
-        let ct = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-        if range_start > 0 {
-            if !(ct.starts_with("video/") || ct.starts_with("audio/")
-                || matches!(ct.as_str(), "application/vnd.apple.mpegurl" | "application/x-mpegurl")) {
-                return write_json_error(stream, 403, "blocked media content-type");
+    let mut client_end: Option<u64> = match range_req {
+        RangeReq::Span(_, e) => Some(e),
+        _ => None,
+    };
+    let mut total: Option<u64> = None;
+    let mut sent: u64 = 0;
+    let mut headers_sent = false;
+    let mut resumes: u32 = 0;
+    let mut last_progress_sent: u64 = 0;
+    const MAX_RESUMES: u32 = 12;
+
+    'attempts: loop {
+        let offset = start.unwrap_or(0) + sent;
+        // طلب upstream: أول مرة بلا Range إذا الزائر ما طلبش؛ بعدها Range
+        // صريح من offset باش الاستئناف يكون دقيقًا.
+        let upstream_range: Option<String> = if !headers_sent && sent == 0 {
+            match range_req {
+                RangeReq::None => None,
+                RangeReq::From(s) => Some(format!("bytes={s}-")),
+                RangeReq::Span(s, e) => Some(format!("bytes={s}-{e}")),
+                RangeReq::Suffix(n) => Some(format!("bytes=-{n}")),
             }
         } else {
-            let mut buf = [0u8; 8192];
-            while prefix.len() < buf.len() {
-                let offset = prefix.len();
-                match reader.read(&mut buf[offset..]) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let chunk = buf[offset..offset + n].to_vec();
-                        prefix.extend_from_slice(&chunk);
-                    }
-                    Err(_) => return write_json_error(stream, 502, "upstream stream unavailable"),
+            Some(match client_end {
+                Some(end) => format!("bytes={offset}-{end}"),
+                None => format!("bytes={offset}-"),
+            })
+        };
+        let extra = upstream_range.as_ref().map(|value| ("Range", value.clone()));
+        let mut resp = match client.get_validated(&grant.url, &grant.headers, extra) {
+            Ok(resp) => resp,
+            Err(_) => {
+                if headers_sent && resumes < MAX_RESUMES {
+                    resumes += 1;
+                    std::thread::sleep(Duration::from_millis(300 * u64::from(resumes.min(5))));
+                    continue 'attempts;
                 }
-                if prefix.len() >= 512 { break; }
+                if headers_sent { return; }
+                return write_json_error(stream, 502, "upstream stream unavailable");
             }
-            if getgo_net::validate_media_content(Some(&content_type), &prefix).is_err() {
-                return write_json_error(stream, 403, "blocked media: content-type/magic mismatch");
+        };
+        let status = resp.status().as_u16();
+        let resp_len = resp.headers().get("content-length")
+            .and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+        let resp_cr = parse_content_range(resp.headers().get("content-range")
+            .and_then(|v| v.to_str().ok()));
+        let content_type = resp.headers().get("content-type")
+            .and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
+
+        // كم بايت نتخطى من جسم هذا الرد قبل ما نبدا نبعث للزائر
+        // (upstream تجاهل Range ورجع من الصفر، أو رجع بداية أبكر من offset).
+        let skip: u64;
+        match status {
+            206 => {
+                let Some((cr_start, cr_end, cr_total)) = resp_cr else {
+                    if headers_sent { return; }
+                    return write_json_error(stream, 502, "upstream stream unavailable");
+                };
+                if cr_total.is_some() { total = cr_total; }
+                if start.is_none() { start = Some(cr_start); }
+                if client_end.is_none() && range_req != RangeReq::None {
+                    // نهاية النطاق للزائر: cr_end تاع أول رد (Suffix/From)
+                    if !headers_sent { client_end = Some(cr_end); }
+                }
+                let offset = start.unwrap_or(0) + sent;
+                if cr_start > offset {
+                    // فجوة: بايتات ناقصة ما نقدروش نخترعوها؛ عاود الطلب.
+                    if resumes < MAX_RESUMES {
+                        resumes += 1;
+                        std::thread::sleep(Duration::from_millis(300));
+                        continue 'attempts;
+                    }
+                    if headers_sent { return; }
+                    return write_json_error(stream, 502, "upstream stream unavailable");
+                }
+                skip = offset - cr_start;
+            }
+            200 => {
+                if resp_len.is_some() { total = resp_len; }
+                if start.is_none() {
+                    // Suffix أو بلا Range: نحسب البداية من الحجم الكلي إن عُرف.
+                    start = Some(match (range_req, total) {
+                        (RangeReq::Suffix(n), Some(t)) => t.saturating_sub(n),
+                        _ => 0,
+                    });
+                }
+                skip = start.unwrap_or(0) + sent;
+                if let Some(t) = total {
+                    if skip > t {
+                        if headers_sent { return; }
+                        return write_range_not_satisfiable(stream, total);
+                    }
+                }
+            }
+            416 => {
+                // offset وصل/تجاوز النهاية: إذا بعثنا كل المتوقع فهذا إكمال.
+                if headers_sent { return; }
+                return write_range_not_satisfiable(stream, total);
+            }
+            _ => {
+                if headers_sent && resumes < MAX_RESUMES {
+                    resumes += 1;
+                    std::thread::sleep(Duration::from_millis(300 * u64::from(resumes.min(5))));
+                    continue 'attempts;
+                }
+                if headers_sent { return; }
+                return write_json_error(stream, 502, "upstream stream unavailable");
             }
         }
+        let start = start.unwrap_or(0);
+        if let Some(t) = total {
+            if start >= t && t > 0 {
+                if headers_sent { return; }
+                return write_range_not_satisfiable(stream, total);
+            }
+            if client_end.is_none() && range_req != RangeReq::None {
+                client_end = Some(t - 1);
+            }
+            if let Some(end) = client_end {
+                if end >= t { client_end = Some(t - 1); }
+            }
+        }
+        // المتوقع إرساله للزائر في هذا الطلب (إن عُرف).
+        let expected: Option<u64> = match (total, client_end) {
+            (_, Some(end)) => Some(end + 1 - start),
+            (Some(t), None) => Some(t - start),
+            _ => resp_len.map(|len| len.saturating_sub(skip) + sent),
+        };
+        if expected.map(|len| len > grant.max_bytes).unwrap_or(false)
+            || total.map(|t| t > grant.max_bytes).unwrap_or(false) {
+            if headers_sent { return; }
+            return write_json_error(stream, 413, "file exceeds streaming size cap");
+        }
+
+        let mut reader = resp.body_mut().as_reader();
+        // Generic: افحص CT+magic قبل أي header للزائر كي نبداو من الصفر.
+        // Range من offset>0 ما فيهش magic؛ نكتفي بـCT وسائطي لأن grant نفسه
+        // ما تصنعش إلا بعد probe ناجح في GenericExtractor.
+        let mut prefix = Vec::new();
+        if generic && !headers_sent {
+            let ct = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            let media_ct = ct.starts_with("video/") || ct.starts_with("audio/")
+                || matches!(ct.as_str(), "application/vnd.apple.mpegurl" | "application/x-mpegurl");
+            if start > 0 {
+                if !media_ct {
+                    return write_json_error(stream, 403, "blocked media content-type");
+                }
+            } else {
+                let mut buf = [0u8; 8192];
+                while prefix.len() < 512 {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => prefix.extend_from_slice(&buf[..n]),
+                        Err(_) => return write_json_error(stream, 502, "upstream stream unavailable"),
+                    }
+                }
+                if getgo_net::validate_media_content(Some(&content_type), &prefix).is_err() {
+                    return write_json_error(stream, 403, "blocked media: content-type/magic mismatch");
+                }
+                // prefix بايتات من بداية الجسم؛ skip (إن وجد) يُخصم منها أولًا.
+                // start==0 هنا وsent==0، فـskip==0 عمليًا في أول محاولة.
+            }
+        }
+
+        if !headers_sent {
+            let is_partial = range_req != RangeReq::None;
+            let status_out = if is_partial { 206 } else { 200 };
+            let mut head = format!(
+                "HTTP/1.1 {status_out} {}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nConnection: close\r\nCache-Control: no-store\r\n{}\r\n",
+                if is_partial { "Partial Content" } else { "OK" },
+                content_disposition(&grant.file_name));
+            if let Some(len) = expected {
+                head.push_str(&format!("Content-Length: {len}\r\n"));
+            }
+            if is_partial {
+                let end = client_end.or_else(|| total.map(|t| t - 1))
+                    .or_else(|| expected.map(|len| start + len - 1));
+                if let Some(end) = end {
+                    head.push_str(&format!("Content-Range: bytes {start}-{end}/{}\r\n",
+                        total.map(|t| t.to_string()).unwrap_or_else(|| "*".into())));
+                }
+            }
+            if let Some(t) = total {
+                head.push_str(&format!("ETag: \"{jti}-{t}\"\r\n"));
+            }
+            head.push_str("\r\n");
+            if stream.write_all(head.as_bytes()).is_err() { return; }
+            headers_sent = true;
+        }
+
+        // تخطي بايتات قبل offset (upstream رجع من أبكر مما نحتاج).
+        let mut to_skip = skip;
+        if !prefix.is_empty() {
+            let take = (prefix.len() as u64).min(to_skip) as usize;
+            to_skip -= take as u64;
+            let rest = &prefix[take..];
+            // ما نتجاوزوش نهاية النطاق المطلوب
+            let allowed = expected.map(|e| e.saturating_sub(sent)).unwrap_or(u64::MAX);
+            let rest = &rest[..(rest.len() as u64).min(allowed) as usize];
+            if !rest.is_empty() {
+                if stream.write_all(rest).is_err() { return; }
+                sent += rest.len() as u64;
+            }
+        }
+        let mut buf = [0u8; 64 * 1024];
+        while to_skip > 0 {
+            let want = (to_skip.min(buf.len() as u64)) as usize;
+            match reader.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => to_skip -= n as u64,
+                Err(_) => break,
+            }
+        }
+        if to_skip > 0 {
+            // الجسم قصير عن offset: استئناف يعاود من نفس النقطة.
+            if resumes < MAX_RESUMES && expected.map(|e| sent < e).unwrap_or(true) {
+                resumes += 1;
+                std::thread::sleep(Duration::from_millis(300));
+                continue 'attempts;
+            }
+            return;
+        }
+
+        // نسخ الجسم؛ انقطاع قبل expected = استئناف upstream، ماشي إغلاق ناقص.
+        let mut interrupted = false;
+        loop {
+            if let Some(e) = expected { if sent >= e { break; } }
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    interrupted = expected.map(|e| sent < e).unwrap_or(false);
+                    break;
+                }
+                Ok(n) => {
+                    let allowed = expected.map(|e| e.saturating_sub(sent)).unwrap_or(u64::MAX);
+                    let n = (n as u64).min(allowed) as usize;
+                    if sent + n as u64 > grant.max_bytes { return; }
+                    if stream.write_all(&buf[..n]).is_err() { return; } // الزائر راح
+                    sent += n as u64;
+                }
+                Err(_) => { interrupted = true; break; }
+            }
+        }
+        let _ = stream.flush();
+        if !interrupted { return; }
+        if sent > last_progress_sent {
+            // تقدّم فعلي منذ آخر استئناف: عدّاد المحاولات يتصفّر جزئيًا
+            // باش ملف كبير على اتصال متقطع يكمل، بصح بلا حلقة لا نهائية.
+            last_progress_sent = sent;
+            resumes = resumes.saturating_sub(1);
+        }
+        if resumes >= MAX_RESUMES { return; }
+        resumes += 1;
+        eprintln!("stream resume {resumes}: sent={sent} expected={expected:?} site={}", grant.site);
+        std::thread::sleep(Duration::from_millis(300 * u64::from(resumes.min(5))));
     }
+}
+
+/// تسليم ملف job من القرص بـstreaming + Range/resume حقيقي.
+/// قبل: الملف كامل في الرام + write_all واحد + مهلة كتابة 30s وRange
+/// متجاهَل — عميل بطيء عبر النفق ياخذ ملفًا ناقصًا وما يقدرش يستأنف.
+fn handle_job_file(stream: &mut TcpStream, state: &Arc<State>, id: u64,
+    headers: &HashMap<String, String>, head_only: bool) {
+    let job = state.jobs.lock().unwrap().get(&id).cloned();
+    let Some(job) = job else { return write_json_error(stream, 404, "job not found"); };
+    let (Some(path), Some(name)) = (job.file_path, job.file_name) else {
+        return write_json_error(stream, 404, "file not ready");
+    };
+    let Ok(mut file) = std::fs::File::open(&path) else {
+        return write_json_error(stream, 404, "file missing");
+    };
+    let Ok(meta) = file.metadata() else {
+        return write_json_error(stream, 404, "file missing");
+    };
+    let total = meta.len();
+    let mtime = meta.modified().ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs()).unwrap_or(0);
+    let etag = format!("\"job{id}-{total}-{mtime}\"");
+    let mut range_req = parse_range_req(headers.get("range").map(String::as_str));
+    // If-Range: إذا الملف تبدّل منذ ما بدا الزائر، ابعث الكل من جديد.
+    if let Some(if_range) = headers.get("if-range") {
+        if if_range.trim() != etag { range_req = RangeReq::None; }
+    }
+    let (start, end) = match resolve_range(range_req, total) {
+        Some(span) => span,
+        None => {
+            if total == 0 && range_req == RangeReq::None { (0, 0) }
+            else { return write_range_not_satisfiable(stream, Some(total)); }
+        }
+    };
+    let len = if total == 0 { 0 } else { end + 1 - start };
+    let is_partial = range_req != RangeReq::None && total > 0;
+    let ctype = match path.extension().and_then(|e| e.to_str()).unwrap_or("")
+        .to_ascii_lowercase().as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "m4a" => "audio/mp4",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "aac" => "audio/aac",
+        "ts" => "video/mp2t",
+        _ => "application/octet-stream",
+    };
     let mut head = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nConnection: close\r\nCache-Control: no-store\r\n{}\r\n",
-        if status == 206 { "Partial Content" } else { "OK" },
-        content_disposition(&grant.file_name));
-    if let Some(len) = content_length { head.push_str(&format!("Content-Length: {len}\r\n")); }
-    if let Some(value) = content_range { head.push_str(&format!("Content-Range: {value}\r\n")); }
+        "HTTP/1.1 {} {}\r\nContent-Type: {ctype}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nConnection: close\r\nCache-Control: no-store\r\n{}\r\n",
+        if is_partial { 206 } else { 200 },
+        if is_partial { "Partial Content" } else { "OK" },
+        content_disposition(&name));
+    if is_partial {
+        head.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
+    }
     head.push_str("\r\n");
-    if stream.write_all(head.as_bytes()).is_err() { return; }
-    let mut sent = prefix.len() as u64;
-    if sent > grant.max_bytes { return; }
-    if !prefix.is_empty() && stream.write_all(&prefix).is_err() { return; }
+    if stream.write_all(head.as_bytes()).is_err() || head_only || len == 0 { return; }
+    use std::io::{Seek, SeekFrom};
+    if file.seek(SeekFrom::Start(start)).is_err() { return; }
+    let mut remaining = len;
     let mut buf = [0u8; 64 * 1024];
-    loop {
-        match reader.read(&mut buf) {
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        match file.read(&mut buf[..want]) {
             Ok(0) => break,
             Ok(n) => {
-                sent += n as u64;
-                if sent > grant.max_bytes { break; } // قطع عند تجاوز السقف
-                if stream.write_all(&buf[..n]).is_err() { break; }
+                if stream.write_all(&buf[..n]).is_err() { return; }
+                remaining -= n as u64;
             }
-            Err(_) => break,
+            Err(_) => return,
         }
     }
     let _ = stream.flush();
@@ -480,15 +803,27 @@ fn handle(mut stream: TcpStream, state: &Arc<State>) {
     impl Drop for ConnGuard { fn drop(&mut self) { self.0.connections.fetch_sub(1, Ordering::Relaxed); } }
     let _guard = ConnGuard(state.clone());
     let peer = stream.peer_addr().map(|a| a.ip()).ok();
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let Some((method, path, headers, body)) = read_request(&mut stream) else { return };
     let ip = visitor_ip(peer, &headers);
     if method == "GET" && path.split('?').next() == Some("/api/stream") {
-        // تمرير حتى 10GB: مهلة كتابة أطول من طلبات API العادية.
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
+        // تمرير حتى 10GB عبر نفق لعميل بطيء: مهلة الكتابة مهلة توقف
+        // (stall) لكل write، ماشي سقف لمدة التحميل كاملة.
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
         handle_stream(&mut stream, state, &path, &headers, &ip);
         return;
+    }
+    if matches!(method.as_str(), "GET" | "HEAD") {
+        if let Some(id) = path.split('?').next()
+            .and_then(|p| p.strip_prefix("/api/jobs/"))
+            .and_then(|rest| rest.strip_suffix("/file"))
+            .and_then(|id| id.parse::<u64>().ok()) {
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
+            handle_job_file(&mut stream, state, id, &headers, method == "HEAD");
+            return;
+        }
     }
     let (status, ctype, payload, extra_header): (u16, &str, Vec<u8>, Option<String>) =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| route(&method, &path, &body, state, &ip)))
@@ -770,11 +1105,8 @@ fn route(method: &str, path: &str, body: &str, state: &Arc<State>, ip: &str) -> 
         _ => {
             if method == "GET" {
                 if let Some(rest) = path.strip_prefix("/api/jobs/") {
-                    if let Some(id_str) = rest.strip_suffix("/file") {
-                        if let Ok(id) = id_str.parse::<u64>() {
-                            return serve_file(state, id);
-                        }
-                    }
+                    // /file يُخدَم في handle() بـstreaming + Range؛ هنا 404 فقط
+                    // إذا وصل بلا headers (ما يصراش في المسار العادي).
                     if let Ok(id) = rest.parse::<u64>() {
                         if let Some(job) = state.jobs.lock().unwrap().get(&id) {
                             return json_resp(200, job.json());
@@ -786,19 +1118,6 @@ fn route(method: &str, path: &str, body: &str, state: &Arc<State>, ip: &str) -> 
         }
     }
 }
-
-fn serve_file(state: &Arc<State>, id: u64) -> (u16, &'static str, Vec<u8>, Option<String>) {
-    let job = state.jobs.lock().unwrap().get(&id).cloned();
-    let Some(job) = job else { return json_resp(404, serde_json::json!({"error": "job not found"})); };
-    let (Some(path), Some(name)) = (job.file_path, job.file_name) else {
-        return json_resp(404, serde_json::json!({"error": "file not ready"}));
-    };
-    match std::fs::read(&path) {
-        Ok(bytes) => (200, "application/octet-stream", bytes, Some(content_disposition(&name))),
-        Err(e) => json_resp(404, serde_json::json!({"error": format!("file missing: {e}")})),
-    }
-}
-
 
 /// تنقية دفاعية: أي بيانات جلسة داخلية ما توصلش للواجهة العامة أبدًا.
 fn public_text(msg: &str) -> String {
@@ -1286,6 +1605,23 @@ mod tests {
             "example.com/watch?id=42");
         assert_ne!(normalize_url_key("https://example.com/watch?id=42"),
             normalize_url_key("https://example.com/watch?id=43"));
+    }
+
+    #[test]
+    fn range_req_parsing_and_resolution() {
+        assert_eq!(parse_range_req(None), RangeReq::None);
+        assert_eq!(parse_range_req(Some("bytes=100-")), RangeReq::From(100));
+        assert_eq!(parse_range_req(Some("bytes=100-199")), RangeReq::Span(100, 199));
+        assert_eq!(parse_range_req(Some("bytes=-500")), RangeReq::Suffix(500));
+        assert_eq!(parse_range_req(Some("bytes=0-99,200-299")), RangeReq::None);
+        assert_eq!(parse_range_req(Some("bytes=abc-")), RangeReq::None);
+        assert_eq!(resolve_range(RangeReq::From(700), 1000), Some((700, 999)));
+        assert_eq!(resolve_range(RangeReq::Span(700, 5000), 1000), Some((700, 999)));
+        assert_eq!(resolve_range(RangeReq::Suffix(500), 1000), Some((500, 999)));
+        assert_eq!(resolve_range(RangeReq::Suffix(5000), 1000), Some((0, 999)));
+        assert_eq!(resolve_range(RangeReq::From(1000), 1000), None);
+        assert_eq!(parse_content_range(Some("bytes 700-999/1000")), Some((700, 999, Some(1000))));
+        assert_eq!(parse_content_range(Some("bytes 700-999/*")), Some((700, 999, None)));
     }
 
     #[test]
