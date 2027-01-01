@@ -93,6 +93,7 @@ struct StreamGrant {
     file_name: String,
     max_bytes: u64,
     expires_at: Instant,
+    site: String,
 }
 
 fn stream_secret() -> Vec<u8> {
@@ -173,9 +174,10 @@ fn random_id() -> String {
     }
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
+const STREAM_MAX_BYTES: u64 = 10_000_000_000; // 10GB كما طلب تقي
 fn stream_max_bytes() -> u64 {
     std::env::var("GETGO_STREAM_MAX_BYTES").ok().and_then(|v| v.parse().ok())
-        .filter(|v| *v > 0).unwrap_or(500_000_000)
+        .filter(|v| *v > 0).unwrap_or(STREAM_MAX_BYTES).min(STREAM_MAX_BYTES)
 }
 
 struct State {
@@ -350,10 +352,20 @@ fn handle_stream(stream: &mut TcpStream, state: &Arc<State>, path: &str,
         fn drop(&mut self) { self.0.active_streams.fetch_sub(1, Ordering::Relaxed); }
     }
     let _guard = StreamGuard(state.clone());
-    if getgo_net::validate_public_url(&grant.url).is_err() {
+    let generic = grant.site == "generic";
+    let url_ok = if generic {
+        getgo_net::validate_generic_url(&grant.url).is_ok()
+    } else {
+        getgo_net::validate_public_url(&grant.url).is_ok()
+    };
+    if !url_ok {
         return write_json_error(stream, 403, "blocked stream URL");
     }
-    let client = HttpClient::with_timeout(getgo_net::DEFAULT_UA, 3600);
+    let client = if generic {
+        HttpClient::generic_with_timeout(getgo_net::DEFAULT_UA, 3600)
+    } else {
+        HttpClient::with_timeout(getgo_net::DEFAULT_UA, 3600)
+    };
     let range = headers.get("range").cloned();
     let extra = range.as_ref().map(|value| ("Range", value.clone()));
     let mut resp = match client.get_validated(&grant.url, &grant.headers, extra) {
@@ -373,6 +385,42 @@ fn handle_stream(stream: &mut TcpStream, state: &Arc<State>, path: &str,
         .and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
     let content_range = resp.headers().get("content-range")
         .and_then(|v| v.to_str().ok()).map(str::to_string);
+    // Generic: اقرأ prefix وافحص CT+magic قبل إرسال أي header/body للزائر.
+    // Range من offset>0 ما فيهش magic؛ نكتفي بـCT وسائطي لأن grant نفسه
+    // ما تصنعش إلا بعد probe ناجح في GenericExtractor.
+    let mut reader = resp.body_mut().as_reader();
+    let mut prefix = Vec::new();
+    if generic {
+        let range_start = headers.get("range")
+            .and_then(|v| v.strip_prefix("bytes="))
+            .and_then(|v| v.split('-').next())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let ct = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if range_start > 0 {
+            if !(ct.starts_with("video/") || ct.starts_with("audio/")
+                || matches!(ct.as_str(), "application/vnd.apple.mpegurl" | "application/x-mpegurl")) {
+                return write_json_error(stream, 403, "blocked media content-type");
+            }
+        } else {
+            let mut buf = [0u8; 8192];
+            while prefix.len() < buf.len() {
+                let offset = prefix.len();
+                match reader.read(&mut buf[offset..]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let chunk = buf[offset..offset + n].to_vec();
+                        prefix.extend_from_slice(&chunk);
+                    }
+                    Err(_) => return write_json_error(stream, 502, "upstream stream unavailable"),
+                }
+                if prefix.len() >= 512 { break; }
+            }
+            if getgo_net::validate_media_content(Some(&content_type), &prefix).is_err() {
+                return write_json_error(stream, 403, "blocked media: content-type/magic mismatch");
+            }
+        }
+    }
     let mut head = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nConnection: close\r\nCache-Control: no-store\r\n{}\r\n",
         if status == 206 { "Partial Content" } else { "OK" },
@@ -381,9 +429,10 @@ fn handle_stream(stream: &mut TcpStream, state: &Arc<State>, path: &str,
     if let Some(value) = content_range { head.push_str(&format!("Content-Range: {value}\r\n")); }
     head.push_str("\r\n");
     if stream.write_all(head.as_bytes()).is_err() { return; }
-    let mut reader = resp.body_mut().as_reader();
+    let mut sent = prefix.len() as u64;
+    if sent > grant.max_bytes { return; }
+    if !prefix.is_empty() && stream.write_all(&prefix).is_err() { return; }
     let mut buf = [0u8; 64 * 1024];
-    let mut sent = 0u64;
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
@@ -416,6 +465,8 @@ fn handle(mut stream: TcpStream, state: &Arc<State>) {
     let Some((method, path, headers, body)) = read_request(&mut stream) else { return };
     let ip = visitor_ip(peer, &headers);
     if method == "GET" && path.split('?').next() == Some("/api/stream") {
+        // تمرير حتى 10GB: مهلة كتابة أطول من طلبات API العادية.
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
         handle_stream(&mut stream, state, &path, &headers, &ip);
         return;
     }
@@ -533,7 +584,7 @@ fn route(method: &str, path: &str, body: &str, state: &Arc<State>, ip: &str) -> 
         ("GET", "/") => (200, "text/html; charset=utf-8", INDEX_HTML.as_bytes().to_vec(), None),
         ("GET", "/api/health") => { state.cache.run_pending_tasks(); json_resp(200, serde_json::json!({
             "ok": true, "engine": "getgo-rs", "version": env!("CARGO_PKG_VERSION"),
-            "sites": ["pinterest", "tiktok", "facebook", "instagram"],
+            "sites": ["pinterest", "tiktok", "facebook", "instagram", "generic"],
             "zero_ytdlp": true, "zero_python": true,
             "turnstile_enabled": state.turnstile.enabled(),
             "cache": { "entries": state.cache.entry_count(),
@@ -550,7 +601,7 @@ fn route(method: &str, path: &str, body: &str, state: &Arc<State>, ip: &str) -> 
             json_resp(200, serde_json::json!({
                 "ok": true, "engine": "getgo-rs", "version": env!("CARGO_PKG_VERSION"),
                 "uptime_secs": state.started_at.elapsed().as_secs(),
-                "sites": ["pinterest", "tiktok", "facebook", "instagram"],
+                "sites": ["pinterest", "tiktok", "facebook", "instagram", "generic"],
                 "jobs": { "active": count(&["queued","extracting","downloading","muxing"]),
                     "done": count(&["done"]), "failed": count(&["failed"]) },
                 "connections": state.connections.load(Ordering::Relaxed),
@@ -615,7 +666,12 @@ fn route(method: &str, path: &str, body: &str, state: &Arc<State>, ip: &str) -> 
                 return json_resp(413, serde_json::json!({
                     "error": "file exceeds streaming size cap", "fallback": "job" }));
             }
-            if getgo_net::validate_public_url(&stream.url).is_err() {
+            let stream_url_ok = if info.site == "generic" {
+                getgo_net::validate_generic_url(&stream.url).is_ok()
+            } else {
+                getgo_net::validate_public_url(&stream.url).is_ok()
+            };
+            if !stream_url_ok {
                 return json_resp(403, serde_json::json!({"error": "blocked stream URL"}));
             }
             let ext = stream.container.as_deref().unwrap_or("mp4");
@@ -630,6 +686,7 @@ fn route(method: &str, path: &str, body: &str, state: &Arc<State>, ip: &str) -> 
                     url: stream.url.clone(), headers: stream.headers.clone(),
                     file_name: file_name.clone(), max_bytes,
                     expires_at: Instant::now() + Duration::from_secs(600),
+                    site: info.site.clone(),
                 });
             }
             let token = sign_stream_token(&state.stream_secret, &jti, exp);
@@ -788,11 +845,23 @@ fn normalize_url_key(raw: &str) -> String {
             if let Some(code) = segments.first() { return format!("facebook-short:{code}"); }
         }
     }
-    // fallback: host+path بلا query تتبع (مع إبقاء v تاع Facebook إن وجد)
+    // fallback generic: host+path+query معنوي مرتب، مع حذف tracking فقط.
+    // حذف كل query يقدر يخلط فيديوهات مختلفة على نفس /watch?id=...
     let path = segments.join("/");
-    match query_value("v") {
-        Some(v) => format!("{host}/{path}?v={v}"),
-        None => format!("{host}/{path}"),
+    let mut pairs: Vec<String> = query.split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter(|pair| {
+            let key = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
+            !key.starts_with("utm_")
+                && !matches!(key.as_str(), "fbclid" | "gclid" | "igsh" | "ref" | "si")
+        })
+        .map(str::to_string)
+        .collect();
+    pairs.sort();
+    if pairs.is_empty() {
+        format!("{host}/{path}")
+    } else {
+        format!("{host}/{path}?{}", pairs.join("&"))
     }
 }
 
@@ -923,6 +992,38 @@ impl Drop for ActiveFiles {
     }
 }
 
+fn validate_generic_downloaded(path: &Path, container: &str) -> Result<(), String> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut prefix = vec![0u8; 8192];
+    let n = file.read(&mut prefix).map_err(|e| e.to_string())?;
+    prefix.truncate(n);
+    let content_types: &[&str] = match container {
+        "mp4" | "m4v" => &["video/mp4"],
+        "mov" => &["video/quicktime"],
+        "webm" => &["video/webm", "audio/webm"],
+        "mkv" => &["video/x-matroska"],
+        "mka" => &["audio/x-matroska"],
+        "m4a" => &["audio/mp4"],
+        "mp3" => &["audio/mpeg"],
+        "ogg" => &["audio/ogg"],
+        "ogv" => &["video/ogg"],
+        "wav" => &["audio/wav"],
+        "flac" => &["audio/flac"],
+        "aac" => &["audio/aac"],
+        // HLS job يخزن segments: TS عادة، أو fMP4 يبدأ ftyp.
+        "ts" | "m3u8" => &["video/mp2t", "video/mp4"],
+        _ => &[],
+    };
+    if content_types.iter().any(|ct| {
+        getgo_net::validate_media_content(Some(ct), &prefix).is_ok()
+    }) {
+        Ok(())
+    } else {
+        Err("downloaded generic file failed media magic validation".into())
+    }
+}
+
 fn run_job(state: &Arc<State>, id: u64, url: String, quality: String) {
     let fail = |state: &Arc<State>, msg: String| update_job(state, id, |j| {
         j.status = "failed".into(); j.message = public_text(&msg);
@@ -940,6 +1041,14 @@ fn run_job(state: &Arc<State>, id: u64, url: String, quality: String) {
         j.status = "downloading".into(); j.message = "التحميل بدا".into();
     });
     let stem = sanitize_filename(&info.title, &info.id);
+    let generic = info.site == "generic";
+    let download_client = if generic {
+        HttpClient::generic_with_timeout(&ctx.http.user_agent, 120)
+    } else {
+        ctx.http.clone()
+    };
+    // التمرير zero-disk حتى 10GB؛ job على القرص يبقى داخل quota التخزين.
+    let job_max_bytes = if generic { 2_000_000_000 } else { STREAM_MAX_BYTES };
     let dir = state.downloads.clone();
     let mut active_files = ActiveFiles::new(state);
     let progress = |state: &Arc<State>, base: u64| {
@@ -964,7 +1073,19 @@ fn run_job(state: &Arc<State>, id: u64, url: String, quality: String) {
         let dest = state.downloads.join(format!("{stem}.{ext}"));
         active_files.add(&dest);
         let mut cb = progress(state, 0);
-        return match getgo_net::download_resume(&ctx.http, &a.url, &dest, &a.headers, &mut cb) {
+        let result = getgo_net::download_resume_capped(
+            &download_client, &a.url, &dest, &a.headers, job_max_bytes, &mut cb)
+            .and_then(|bytes| {
+                if generic {
+                    validate_generic_downloaded(&dest, ext)
+                        .map_err(|e| {
+                            let _ = std::fs::remove_file(&dest);
+                            getgo_net::NetError(e)
+                        })?;
+                }
+                Ok(bytes)
+            });
+        return match result {
             Ok(bytes) => update_job(state, id, |j| {
                 j.status = "done".into();
                 j.message = format!("كمل تحميل الصوت ({bytes} بايت)");
@@ -990,7 +1111,7 @@ fn run_job(state: &Arc<State>, id: u64, url: String, quality: String) {
             for stream in [v, a] {
                 let dest = if stream.stream_id == v.stream_id { &vdest } else { &adest };
                 let mut cb = progress(state, base);
-                match getgo_net::download_resume(&ctx.http, &stream.url, dest, &stream.headers, &mut cb) {
+                match getgo_net::download_resume_capped(&download_client, &stream.url, dest, &stream.headers, job_max_bytes, &mut cb) {
                     Ok(bytes) => base += bytes,
                     Err(e) => return fail(state, format!("download {} failed: {e} (الملف .part بقى للاستئناف)", stream.stream_id)),
                 }
@@ -1042,10 +1163,18 @@ fn run_job(state: &Arc<State>, id: u64, url: String, quality: String) {
         active_files.add(&dest);
         let mut cb = progress(state, 0);
         let result = if stream.kind == StreamKind::Hls {
-            getgo_net::download_hls(&ctx.http, &stream.url, &dest, &stream.headers, &mut cb)
+            getgo_net::download_hls_capped(&download_client, &stream.url, &dest, &stream.headers, job_max_bytes, &mut cb)
         } else {
-            getgo_net::download_resume(&ctx.http, &stream.url, &dest, &stream.headers, &mut cb)
-        };
+            getgo_net::download_resume_capped(&download_client, &stream.url, &dest, &stream.headers, job_max_bytes, &mut cb)
+        }.and_then(|bytes| {
+            if generic {
+                validate_generic_downloaded(&dest, ext).map_err(|e| {
+                    let _ = std::fs::remove_file(&dest);
+                    getgo_net::NetError(e)
+                })?;
+            }
+            Ok(bytes)
+        });
         match result {
             Ok(bytes) => {
                 update_job(state, id, |j| {
@@ -1099,6 +1228,16 @@ mod tests {
         assert_eq!(normalize_url_key("https://www.facebook.com/watch/?v=789&ref=share"), "facebook:789");
         assert_eq!(cache_key("https://vt.tiktok.com/AbC/", "1080"),
             cache_key("https://vt.tiktok.com/AbC?y=1", "1080p"));
+        assert_eq!(normalize_url_key("https://example.com/watch?id=42&utm_source=x"),
+            "example.com/watch?id=42");
+        assert_ne!(normalize_url_key("https://example.com/watch?id=42"),
+            normalize_url_key("https://example.com/watch?id=43"));
+    }
+
+    #[test]
+    fn stream_cap_is_10gb() {
+        assert_eq!(STREAM_MAX_BYTES, 10_000_000_000);
+        assert!(stream_max_bytes() <= STREAM_MAX_BYTES);
     }
 
     #[test]

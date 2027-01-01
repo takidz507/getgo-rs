@@ -1,5 +1,6 @@
 //! getgo-extractors: Extractor trait + registry + Pinterest + YouTube.
 //! صفر yt-dlp، صفر Python. روابط عامة فقط، بلا كوكيز حساب، بلا تجاوز login/CAPTCHA/DRM.
+pub mod generic;
 pub mod js_runtime;
 pub mod resilience;
 pub mod pinterest;
@@ -56,6 +57,8 @@ impl ExtractorRegistry {
                 Box::new(social::TikTokExtractor),
                 Box::new(social::FacebookExtractor),
                 Box::new(social::InstagramExtractor),
+                // Generic آخر واحد: المواقع الخاصة ما تطيحش فيه.
+                Box::new(generic::GenericExtractor),
             ],
         }
     }
@@ -106,6 +109,9 @@ mod tests {
         assert_eq!(r.resolve("https://www.tiktok.com/@u/video/1").unwrap().name(), "tiktok");
         assert_eq!(r.resolve("https://fb.watch/abc").unwrap().name(), "facebook");
         assert_eq!(r.resolve("https://www.instagram.com/reel/ABC/").unwrap().name(), "instagram");
-        assert!(r.resolve("https://example.com/x").is_none());
+        assert_eq!(r.resolve("https://example.com/x").unwrap().name(), "generic");
+        assert_eq!(r.resolve("http://example.com:80/x").unwrap().name(), "generic");
+        assert!(r.resolve("http://127.0.0.1/x").is_none());
+        assert!(r.resolve("file:///etc/passwd").is_none());
     }
 }

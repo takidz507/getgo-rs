@@ -204,3 +204,14 @@ cargo run --release -p getgo-web   # http://127.0.0.1:8787
 برابط إطلاق `#pair=<nonce>` (لمرة واحدة، 60 ثانية) أو رمز 6 أرقام احتياطي،
 مع فحص صارم Host/Origin. TikTok/Pinterest يبقاو على خادم الموقع.
 التفاصيل والتشغيل Windows/Linux: `crates/getgo-local-agent/README.md`.
+
+## GenericExtractor الآمن
+
+بعد extractors الخاصة، `generic` يخدم المواقع العامة وروابط الوسائط المباشرة:
+`video/source`، `og:video`، JSON-LD `VideoObject`، وروابط
+mp4/webm/m3u8 الواضحة. الحماية محروقة في المحرك: http/https على 80/443
+فقط، رفض credentials وDNS غير العام عند الاتصال وكل redirect (3 كحد
+أقصى)، HTML حتى 2MB، timeout استخراج 15s، وفحص كل مرشح
+بـContent-Type + magic bytes وسائط فقط. تمرير zero-disk في الويب حتى
+10GB مع HMAC/Turnstile/rate limit؛ job على القرص يبقى داخل quota
+التخزين. YouTube مرفوض من واجهة الويب وما يرجعش عبر generic.

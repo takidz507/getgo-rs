@@ -1,7 +1,7 @@
 //! getgo-net: HTTP client (ureq + rustls) + downloader بـ Range/resume + HLS segments.
 //! ملاحظة صريحة: هذا ماشي stealth/TLS-fingerprint client (wreq مؤجل)؛
 //! يخدم للروابط العامة، والمواقع اللي تمنع بلا حساب نعلنوها blocker ماشي نتجاوزوها.
-use getgo_core::DownloadEvent;
+use getgo_core::{DownloadEvent, StreamKind};
 use ureq::ResponseExt;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -93,14 +93,20 @@ fn parse_url_parts(url: &str) -> Result<(String, String, Option<u16>), NetError>
     Ok((scheme, host.trim_end_matches('.').to_string(), port))
 }
 
-/// أي طلب خارجي: HTTPS فقط، بلا credentials، بورت 443 فقط، وhost ماشي IP خاص.
-pub fn validate_public_url(url: &str) -> Result<String, NetError> {
+fn validate_url_policy(url: &str, generic_web: bool) -> Result<String, NetError> {
     let (scheme, host, port) = parse_url_parts(url)?;
-    if scheme != "https" {
-        return Err(NetError("blocked URL: only https is allowed".into()));
-    }
-    if port.map(|p| p != 443).unwrap_or(false) {
-        return Err(NetError("blocked URL: only port 443 is allowed".into()));
+    let standard_port = match scheme.as_str() {
+        "https" => 443,
+        "http" if generic_web => 80,
+        _ if generic_web => {
+            return Err(NetError("blocked URL: only http/https are allowed".into()));
+        }
+        _ => return Err(NetError("blocked URL: only https is allowed".into())),
+    };
+    if port.map(|p| p != standard_port).unwrap_or(false) {
+        return Err(NetError(format!(
+            "blocked URL: only standard port {standard_port} is allowed for {scheme}"
+        )));
     }
     if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local")
         || host.ends_with(".internal") || host.ends_with(".home.arpa") {
@@ -114,19 +120,144 @@ pub fn validate_public_url(url: &str) -> Result<String, NetError> {
     Ok(host)
 }
 
+/// أي طلب خارجي خاص: HTTPS فقط، بلا credentials، بورت 443 فقط، وhost ماشي IP خاص.
+pub fn validate_public_url(url: &str) -> Result<String, NetError> {
+    validate_url_policy(url, false)
+}
+
+/// GenericExtractor: http/https على البورت القياسي فقط (80/443)، بلا
+/// credentials، وhost عام. فحص DNS الفعلي عند الاتصال في PublicOnlyResolver.
+pub fn validate_generic_url(url: &str) -> Result<String, NetError> {
+    validate_url_policy(url, true)
+}
+
 fn host_is(host: &str, domain: &str) -> bool {
     host == domain || host.ends_with(&format!(".{domain}"))
 }
 
-/// Allowlist روابط المستخدم في واجهة الويب (بلا YouTube، كما قرر تقي).
+/// روابط واجهة الويب: extractors الخاصة أولًا (HTTPS)، ثم GenericExtractor
+/// للمواقع العامة. YouTube محذوف من الواجهة بقرار تقي، فما يرجعش عبر generic.
 pub fn validate_supported_web_url(url: &str) -> Result<&'static str, NetError> {
-    let host = validate_public_url(url)?;
+    let (_, host, _) = parse_url_parts(url)?;
+    if host_is(&host, "youtube.com") || host_is(&host, "youtu.be")
+        || host_is(&host, "youtube-nocookie.com") {
+        return Err(NetError("unsupported URL: YouTube is not available on this site".into()));
+    }
     let pinterest = host == "pin.it" || host.split('.').any(|part| part == "pinterest");
-    if host_is(&host, "tiktok.com") { return Ok("tiktok"); }
-    if pinterest { return Ok("pinterest"); }
-    if host_is(&host, "facebook.com") || host == "fb.watch" || host == "fb.com" { return Ok("facebook"); }
-    if host_is(&host, "instagram.com") { return Ok("instagram"); }
-    Err(NetError("unsupported URL: only TikTok, Pinterest, Facebook and Instagram public links".into()))
+    let special = if host_is(&host, "tiktok.com") { Some("tiktok") }
+        else if pinterest { Some("pinterest") }
+        else if host_is(&host, "facebook.com") || host == "fb.watch" || host == "fb.com" {
+            Some("facebook")
+        } else if host_is(&host, "instagram.com") { Some("instagram") }
+        else { None };
+    if let Some(site) = special {
+        validate_public_url(url)?;
+        return Ok(site);
+    }
+    validate_generic_url(url)?;
+    Ok("generic")
+}
+
+/// تحقق وسائط صارم: Content-Type وسائطي + magic bytes مطابقة.
+/// يرجع نوع stream والحاوية؛ أي اختلاف/ملف تنفيذي/أرشيف/HTML يترفض.
+pub fn validate_media_content(
+    content_type: Option<&str>,
+    prefix: &[u8],
+) -> Result<(StreamKind, &'static str), NetError> {
+    let ct = content_type.unwrap_or("")
+        .split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let reject = || NetError(format!("blocked media: content-type/magic mismatch ({ct})"));
+
+    let text_start = {
+        let mut bytes = prefix;
+        if bytes.starts_with(&[0xef, 0xbb, 0xbf]) { bytes = &bytes[3..]; }
+        while bytes.first().map(|b| b.is_ascii_whitespace()).unwrap_or(false) {
+            bytes = &bytes[1..];
+        }
+        bytes
+    };
+    if text_start.starts_with(b"#EXTM3U") {
+        if matches!(ct.as_str(),
+            "application/vnd.apple.mpegurl" | "application/x-mpegurl"
+            | "application/mpegurl" | "audio/mpegurl" | "audio/x-mpegurl"
+            | "text/plain") {
+            return Ok((StreamKind::Hls, "m3u8"));
+        }
+        return Err(reject());
+    }
+    if prefix.len() >= 12 && &prefix[4..8] == b"ftyp" {
+        let brand = &prefix[8..12];
+        if matches!(brand, b"M4A " | b"M4B " | b"M4P ") {
+            if matches!(ct.as_str(), "audio/mp4" | "audio/x-m4a" | "audio/m4a") {
+                return Ok((StreamKind::AudioOnly, "m4a"));
+            }
+            return Err(reject());
+        }
+        if brand == b"qt  " {
+            if ct == "video/quicktime" { return Ok((StreamKind::Muxed, "mov")); }
+            return Err(reject());
+        }
+        if matches!(ct.as_str(), "video/mp4" | "video/x-m4v" | "video/mpeg4") {
+            return Ok((StreamKind::Muxed, "mp4"));
+        }
+        return Err(reject());
+    }
+    if prefix.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        return match ct.as_str() {
+            "video/webm" => Ok((StreamKind::Muxed, "webm")),
+            "audio/webm" => Ok((StreamKind::AudioOnly, "webm")),
+            "video/x-matroska" => Ok((StreamKind::Muxed, "mkv")),
+            "audio/x-matroska" => Ok((StreamKind::AudioOnly, "mka")),
+            _ => Err(reject()),
+        };
+    }
+    if prefix.starts_with(b"OggS") {
+        return match ct.as_str() {
+            "audio/ogg" | "application/ogg" => Ok((StreamKind::AudioOnly, "ogg")),
+            "video/ogg" => Ok((StreamKind::Muxed, "ogv")),
+            _ => Err(reject()),
+        };
+    }
+    if prefix.len() >= 12 && &prefix[0..4] == b"RIFF" && &prefix[8..12] == b"WAVE" {
+        if matches!(ct.as_str(), "audio/wav" | "audio/x-wav" | "audio/wave") {
+            return Ok((StreamKind::AudioOnly, "wav"));
+        }
+        return Err(reject());
+    }
+    if prefix.starts_with(b"fLaC") {
+        if matches!(ct.as_str(), "audio/flac" | "audio/x-flac") {
+            return Ok((StreamKind::AudioOnly, "flac"));
+        }
+        return Err(reject());
+    }
+    if prefix.starts_with(b"ID3")
+        || (prefix.len() >= 2 && prefix[0] == 0xff && (prefix[1] & 0xe0) == 0xe0
+            && ((prefix[1] >> 1) & 0x03) != 0)
+    {
+        if matches!(ct.as_str(), "audio/mpeg" | "audio/mp3") {
+            return Ok((StreamKind::AudioOnly, "mp3"));
+        }
+        return Err(reject());
+    }
+    if prefix.len() >= 2 && prefix[0] == 0xff && (prefix[1] & 0xf6) == 0xf0 {
+        if matches!(ct.as_str(), "audio/aac" | "audio/x-aac") {
+            return Ok((StreamKind::AudioOnly, "aac"));
+        }
+        return Err(reject());
+    }
+    if prefix.starts_with(b"FLV\x01") {
+        if matches!(ct.as_str(), "video/x-flv" | "video/flv") {
+            return Ok((StreamKind::Muxed, "flv"));
+        }
+        return Err(reject());
+    }
+    if prefix.len() > 376 && prefix[0] == 0x47 && prefix[188] == 0x47 && prefix[376] == 0x47 {
+        if matches!(ct.as_str(), "video/mp2t" | "video/mpeg") {
+            return Ok((StreamKind::Muxed, "ts"));
+        }
+        return Err(reject());
+    }
+    Err(reject())
 }
 
 #[derive(Clone)]
@@ -134,6 +265,17 @@ pub struct HttpClient {
     agent: ureq::Agent,
     pub user_agent: String,
     allow_private: bool,
+    generic_web: bool,
+    max_redirects: usize,
+}
+
+pub struct LimitedResponse {
+    pub status: u16,
+    pub final_url: String,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+    pub total_length: Option<u64>,
+    pub truncated: bool,
 }
 
 pub struct HttpResponse {
@@ -179,20 +321,32 @@ impl HttpClient {
     }
     pub fn with_timeout(user_agent: &str, timeout_secs: u64) -> Self {
         Self { agent: Self::build_agent(timeout_secs, false),
-            user_agent: user_agent.to_string(), allow_private: false }
+            user_agent: user_agent.to_string(), allow_private: false,
+            generic_web: false, max_redirects: 5 }
+    }
+    /// عميل GenericExtractor: http/https قياسي، 3 redirects كحد أقصى،
+    /// وresolver يرفض أي DNS غير عام عند الاتصال نفسه.
+    pub fn generic_with_timeout(user_agent: &str, timeout_secs: u64) -> Self {
+        Self { agent: Self::build_agent(timeout_secs, false),
+            user_agent: user_agent.to_string(), allow_private: false,
+            generic_web: true, max_redirects: 3 }
     }
     pub fn new(user_agent: &str) -> Self {
         Self::with_timeout(user_agent, 60)
     }
+    pub fn is_generic_web(&self) -> bool { self.generic_web }
     #[cfg(test)]
     fn new_allowing_private_for_tests(user_agent: &str) -> Self {
         Self { agent: Self::build_agent(60, true),
-            user_agent: user_agent.to_string(), allow_private: true }
+            user_agent: user_agent.to_string(), allow_private: true,
+            generic_web: false, max_redirects: 5 }
     }
     fn validate(&self, url: &str) -> Result<String, NetError> {
         if self.allow_private {
             let (_, host, _) = parse_url_parts(url)?;
             Ok(host)
+        } else if self.generic_web {
+            validate_generic_url(url)
         } else {
             validate_public_url(url)
         }
@@ -203,7 +357,7 @@ impl HttpClient {
         -> Result<ureq::http::Response<ureq::Body>, NetError> {
         let mut current = url.to_string();
         let mut current_headers = headers.clone();
-        for hop in 0..=5 {
+        for hop in 0..=self.max_redirects {
             let host = self.validate(&current)?;
             let mut req = self.agent.get(&current);
             if !current_headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
@@ -213,7 +367,12 @@ impl HttpClient {
             if let Some((name, value)) = &extra_header { req = req.header(*name, value); }
             let resp = req.call().map_err(ne)?;
             let status = resp.status().as_u16();
-            if matches!(status, 301 | 302 | 303 | 307 | 308) && hop < 5 {
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if hop >= self.max_redirects {
+                    return Err(NetError(format!(
+                        "blocked URL: too many redirects (max {})", self.max_redirects
+                    )));
+                }
                 let Some(location) = resp.headers().get("location")
                     .and_then(|v| v.to_str().ok()).map(str::to_string) else {
                     return Ok(resp);
@@ -240,6 +399,47 @@ impl HttpClient {
         let headers = collect_headers(&resp);
         let body = resp.body_mut().read_to_string().map_err(ne)?;
         Ok(HttpResponse { status, final_url, body, headers })
+    }
+
+    /// جلب generic محدود: Range لأول max_bytes، تحقق من كل redirect،
+    /// وقراءة max_bytes+1 فقط لاكتشاف التجاوز بلا تحميل ملف كامل.
+    pub fn get_generic_limited(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+        max_bytes: usize,
+    ) -> Result<LimitedResponse, NetError> {
+        if !self.generic_web {
+            return Err(NetError("generic fetch requires generic HTTP client".into()));
+        }
+        if max_bytes == 0 {
+            return Err(NetError("generic fetch max_bytes must be positive".into()));
+        }
+        let range = format!("bytes=0-{}", max_bytes - 1);
+        let mut resp = self.get_validated(url, headers, Some(("Range", range)))?;
+        let status = resp.status().as_u16();
+        let final_url = resp.get_uri().to_string();
+        let headers = collect_headers(&resp);
+        let total_length = if status == 206 {
+            headers.get("content-range")
+                .and_then(|v| v.rsplit('/').next())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        } else {
+            headers.get("content-length")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        };
+        let mut body = Vec::with_capacity(max_bytes.min(64 * 1024));
+        let mut reader = resp.body_mut().as_reader();
+        let mut buf = [0u8; 16 * 1024];
+        while body.len() <= max_bytes {
+            let want = (max_bytes + 1 - body.len()).min(buf.len());
+            let n = reader.read(&mut buf[..want]).map_err(ne)?;
+            if n == 0 { break; }
+            body.extend_from_slice(&buf[..n]);
+        }
+        let truncated = body.len() > max_bytes
+            || total_length.map(|total| total > max_bytes as u64).unwrap_or(false);
+        Ok(LimitedResponse { status, final_url, headers, body, total_length, truncated })
     }
 
     pub fn post_form(&self, url: &str, form_body: &str) -> Result<HttpResponse, NetError> {
@@ -294,11 +494,26 @@ pub fn download_resume(
     headers: &HashMap<String, String>,
     on_event: &mut dyn FnMut(DownloadEvent),
 ) -> Result<u64, NetError> {
+    download_resume_capped(client, url, dest, headers, u64::MAX, on_event)
+}
+
+pub fn download_resume_capped(
+    client: &HttpClient,
+    url: &str,
+    dest: &Path,
+    headers: &HashMap<String, String>,
+    max_bytes: u64,
+    on_event: &mut dyn FnMut(DownloadEvent),
+) -> Result<u64, NetError> {
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() { std::fs::create_dir_all(parent).map_err(ne)?; }
     }
     let part = part_path(dest);
     let mut downloaded = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    if downloaded > max_bytes {
+        let _ = std::fs::remove_file(&part);
+        return Err(NetError(format!("download exceeds size cap ({max_bytes} bytes)")));
+    }
     // تحميل مجزأ بـ Range دائمًا: بعض CDNs (googlevideo) ترجع 403 على GET كامل
     // وتقبل Range. chunk=10MB مع استئناف من آخر بايت في .part.
     const CHUNK: u64 = 1_000_000; // googlevideo يرجع 403 على Range أكبر من ~2-4MB في بيئة الاختبار
@@ -321,11 +536,20 @@ pub fn download_resume(
                 // السيرفر تجاهل Range: نبدا من الصفر ونقرا الكل مرة واحدة
                 total = resp.headers().get("content-length").and_then(|v| v.to_str().ok())
                     .and_then(|v| v.trim().parse::<u64>().ok());
+                if total.map(|t| t > max_bytes).unwrap_or(false) {
+                    let _ = std::fs::remove_file(&part);
+                    return Err(NetError(format!("download exceeds size cap ({max_bytes} bytes)")));
+                }
                 downloaded = 0;
                 let mut file = std::fs::File::create(&part).map_err(ne)?;
                 on_event(DownloadEvent::Started { total, resumed_from: 0 }); let mut reader = resp.body_mut().as_reader();
                 let mut buf = [0u8; 64 * 1024];
                 loop { let n = reader.read(&mut buf).map_err(ne)?; if n == 0 { break; }
+                    if downloaded + n as u64 > max_bytes {
+                        drop(file);
+                        let _ = std::fs::remove_file(&part);
+                        return Err(NetError(format!("download exceeds size cap ({max_bytes} bytes)")));
+                    }
                     file.write_all(&buf[..n]).map_err(ne)?; downloaded += n as u64;
                     on_event(DownloadEvent::Progress { downloaded, total }); }
                 file.flush().map_err(ne)?;
@@ -334,12 +558,21 @@ pub fn download_resume(
             416 if downloaded > 0 => { total = Some(downloaded); break; }
             other => return Err(NetError(format!("download HTTP {other} for {url}"))),
         }
+        if total.map(|t| t > max_bytes).unwrap_or(false) {
+            let _ = std::fs::remove_file(&part);
+            return Err(NetError(format!("download exceeds size cap ({max_bytes} bytes)")));
+        }
         if !started { on_event(DownloadEvent::Started { total, resumed_from: downloaded }); started = true; }
         let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&part).map_err(ne)?;
         let mut reader = resp.body_mut().as_reader();
         let mut buf = [0u8; 64 * 1024];
         let mut chunk_got = 0u64;
         loop { let n = reader.read(&mut buf).map_err(ne)?; if n == 0 { break; }
+            if downloaded + n as u64 > max_bytes {
+                drop(file);
+                let _ = std::fs::remove_file(&part);
+                return Err(NetError(format!("download exceeds size cap ({max_bytes} bytes)")));
+            }
             file.write_all(&buf[..n]).map_err(ne)?; downloaded += n as u64; chunk_got += n as u64;
             on_event(DownloadEvent::Progress { downloaded, total }); }
         file.flush().map_err(ne)?;
@@ -377,24 +610,51 @@ pub fn parse_m3u8(text: &str, base_url: &str) -> Vec<(Option<u64>, String)> {
 }
 
 pub fn resolve_url(base: &str, rel: &str) -> String {
+    let rel = rel.trim();
     if rel.starts_with("http://") || rel.starts_with("https://") {
         return rel.to_string();
     }
+    let scheme = base.split("://").next().unwrap_or("https");
     if let Some(rest) = rel.strip_prefix("//") {
-        let scheme = base.split("://").next().unwrap_or("https");
         return format!("{scheme}://{rest}");
     }
-    // origin
-    let mut parts = base.splitn(4, '/');
-    let scheme = parts.next().unwrap_or("https:");
-    let _ = parts.next();
-    let host = parts.next().unwrap_or("");
-    if rel.starts_with('/') {
-        return format!("{scheme}//{host}{rel}");
+    let Some((_, after_scheme)) = base.split_once("://") else {
+        return rel.to_string();
+    };
+    let (authority, base_tail) = match after_scheme.find('/') {
+        Some(i) => (&after_scheme[..i], &after_scheme[i..]),
+        None => (after_scheme, "/"),
+    };
+    let origin = format!("{scheme}://{authority}");
+    if rel.starts_with('#') {
+        return format!("{}{}", base.split('#').next().unwrap_or(base), rel);
     }
-    let base_no_query = base.split('?').next().unwrap_or(base);
-    let dir = base_no_query.rsplit_once('/').map(|(d, _)| d).unwrap_or(base_no_query);
-    format!("{dir}/{rel}")
+    if rel.starts_with('?') {
+        let base_no_query = base.split(['?', '#']).next().unwrap_or(base);
+        return format!("{base_no_query}{rel}");
+    }
+    let (rel_path, rel_suffix) = match rel.find(['?', '#']) {
+        Some(i) => (&rel[..i], &rel[i..]),
+        None => (rel, ""),
+    };
+    let base_path = base_tail.split(['?', '#']).next().unwrap_or("/");
+    let joined = if rel_path.starts_with('/') {
+        rel_path.to_string()
+    } else {
+        let dir = base_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        format!("{dir}/{rel_path}")
+    };
+    // تطبيع . و.. بلا السماح بالخروج فوق جذر origin.
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in joined.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => { segments.pop(); }
+            value => segments.push(value),
+        }
+    }
+    let trailing = if joined.ends_with('/') && !segments.is_empty() { "/" } else { "" };
+    format!("{origin}/{}{trailing}{rel_suffix}", segments.join("/"))
 }
 
 /// تحميل HLS: master -> أعلى bandwidth، ثم segments بالترتيب في .part
@@ -406,23 +666,53 @@ pub fn download_hls(
     headers: &HashMap<String, String>,
     on_event: &mut dyn FnMut(DownloadEvent),
 ) -> Result<u64, NetError> {
-    let first = client.get_text(url, headers)?;
-    if first.status != 200 {
-        return Err(NetError(format!("HLS playlist HTTP {}", first.status)));
+    download_hls_capped(client, url, dest, headers, u64::MAX, on_event)
+}
+
+fn fetch_hls_playlist(
+    client: &HttpClient,
+    url: &str,
+    headers: &HashMap<String, String>,
+) -> Result<(String, String), NetError> {
+    if client.is_generic_web() {
+        let resp = client.get_generic_limited(url, headers, 2 * 1024 * 1024)?;
+        if !matches!(resp.status, 200 | 206) {
+            return Err(NetError(format!("HLS playlist HTTP {}", resp.status)));
+        }
+        if resp.truncated {
+            return Err(NetError("blocked HLS playlist: exceeds 2MB".into()));
+        }
+        validate_media_content(
+            resp.headers.get("content-type").map(String::as_str), &resp.body)?;
+        Ok((String::from_utf8_lossy(&resp.body).to_string(), resp.final_url))
+    } else {
+        let resp = client.get_text(url, headers)?;
+        if resp.status != 200 {
+            return Err(NetError(format!("HLS playlist HTTP {}", resp.status)));
+        }
+        Ok((resp.body, resp.final_url))
     }
-    let entries = parse_m3u8(&first.body, &first.final_url);
-    let segments: Vec<String> = if first.body.contains("#EXT-X-STREAM-INF") {
+}
+
+pub fn download_hls_capped(
+    client: &HttpClient,
+    url: &str,
+    dest: &Path,
+    headers: &HashMap<String, String>,
+    max_bytes: u64,
+    on_event: &mut dyn FnMut(DownloadEvent),
+) -> Result<u64, NetError> {
+    let (first_body, first_final_url) = fetch_hls_playlist(client, url, headers)?;
+    let entries = parse_m3u8(&first_body, &first_final_url);
+    let segments: Vec<String> = if first_body.contains("#EXT-X-STREAM-INF") {
         let best = entries
             .iter()
             .max_by_key(|(bw, _)| bw.unwrap_or(0))
             .ok_or_else(|| NetError("HLS master has no variants".into()))?
             .1
             .clone();
-        let media = client.get_text(&best, headers)?;
-        if media.status != 200 {
-            return Err(NetError(format!("HLS media playlist HTTP {}", media.status)));
-        }
-        parse_m3u8(&media.body, &media.final_url).into_iter().map(|(_, u)| u).collect()
+        let (media_body, media_final_url) = fetch_hls_playlist(client, &best, headers)?;
+        parse_m3u8(&media_body, &media_final_url).into_iter().map(|(_, u)| u).collect()
     } else {
         entries.into_iter().map(|(_, u)| u).collect()
     };
@@ -450,6 +740,12 @@ pub fn download_hls(
         std::fs::File::create(&part).map_err(ne)?
     };
     let mut downloaded = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    if downloaded > max_bytes {
+        drop(file);
+        let _ = std::fs::remove_file(&part);
+        let _ = std::fs::remove_file(&state_path);
+        return Err(NetError(format!("download exceeds size cap ({max_bytes} bytes)")));
+    }
     on_event(DownloadEvent::Started { total: None, resumed_from: downloaded });
 
     for (i, seg) in segments.iter().enumerate().skip(resumed) {
@@ -457,12 +753,36 @@ pub fn download_hls(
         if resp.status().as_u16() != 200 {
             return Err(NetError(format!("HLS segment {i} HTTP {}", resp.status().as_u16())));
         }
+        if client.is_generic_web() {
+            let ct = resp.headers().get("content-type")
+                .and_then(|v| v.to_str().ok()).unwrap_or("")
+                .split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            if !(ct.starts_with("video/") || ct.starts_with("audio/")
+                || matches!(ct.as_str(), "application/octet-stream" | "binary/octet-stream")) {
+                return Err(NetError(format!("blocked HLS segment content-type ({ct})")));
+            }
+        }
+        if let Some(len) = resp.headers().get("content-length")
+            .and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok()) {
+            if downloaded + len > max_bytes {
+                drop(file);
+                let _ = std::fs::remove_file(&part);
+                let _ = std::fs::remove_file(&state_path);
+                return Err(NetError(format!("download exceeds size cap ({max_bytes} bytes)")));
+            }
+        }
         let mut reader = resp.body_mut().as_reader();
         let mut buf = [0u8; 64 * 1024];
         loop {
             let n = reader.read(&mut buf).map_err(ne)?;
             if n == 0 {
                 break;
+            }
+            if downloaded + n as u64 > max_bytes {
+                drop(file);
+                let _ = std::fs::remove_file(&part);
+                let _ = std::fs::remove_file(&state_path);
+                return Err(NetError(format!("download exceeds size cap ({max_bytes} bytes)")));
             }
             file.write_all(&buf[..n]).map_err(ne)?;
             downloaded += n as u64;
@@ -497,6 +817,10 @@ mod tests {
     fn resolve_relative() {
         assert_eq!(resolve_url("https://a.com/x/y.m3u8?tok=1", "seg1.ts"), "https://a.com/x/seg1.ts");
         assert_eq!(resolve_url("https://a.com/x/y.m3u8", "/seg.ts"), "https://a.com/seg.ts");
+        assert_eq!(resolve_url("https://a.com/x/y/page.html", "../v.mp4?x=1"),
+            "https://a.com/x/v.mp4?x=1");
+        assert_eq!(resolve_url("http://a.com/x/page", "//cdn.example.com/v.webm"),
+            "http://cdn.example.com/v.webm");
     }
 
     /// سيرفر محلي صغير يخدم Range: نختبر resume حقيقي بلا شبكة خارجية.
@@ -570,6 +894,12 @@ mod tests {
         assert!(validate_supported_web_url("https://127.0.0.1/admin").is_err());
         assert!(validate_supported_web_url("https://tiktok.com@127.0.0.1/").is_err());
         assert!(validate_supported_web_url("http://www.tiktok.com/@u/video/1").is_err());
+        assert_eq!(validate_supported_web_url("https://example.com/watch").unwrap(), "generic");
+        assert_eq!(validate_supported_web_url("http://example.com:80/watch").unwrap(), "generic");
+        assert!(validate_supported_web_url("http://example.com:8080/watch").is_err());
+        assert!(validate_supported_web_url("https://example.com:80/watch").is_err());
+        assert!(validate_supported_web_url("file:///etc/passwd").is_err());
+        assert!(validate_supported_web_url("https://user:pass@example.com/").is_err());
         assert!(validate_public_url("https://169.254.169.254/latest/meta-data/").is_err());
         assert!(validate_public_url("https://[::1]/").is_err());
         assert!(validate_public_url("https://example.com:8443/").is_err());
@@ -577,5 +907,19 @@ mod tests {
         assert!(!is_public_ip("100.64.0.1".parse().unwrap()));
         assert!(!is_public_ip("fd00::1".parse().unwrap()));
         assert!(is_public_ip("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn media_content_type_and_magic_must_match() {
+        let mp4 = [0, 0, 0, 24, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm'];
+        assert_eq!(validate_media_content(Some("video/mp4"), &mp4).unwrap().1, "mp4");
+        assert!(validate_media_content(Some("application/octet-stream"), &mp4).is_err());
+        assert!(validate_media_content(Some("video/mp4"), b"MZ\x90\x00").is_err());
+        assert_eq!(validate_media_content(
+            Some("application/vnd.apple.mpegurl"), b"#EXTM3U\n").unwrap().0,
+            StreamKind::Hls);
+        assert_eq!(validate_media_content(
+            Some("video/webm"), &[0x1a, 0x45, 0xdf, 0xa3]).unwrap().1, "webm");
+        assert!(validate_media_content(Some("text/html"), b"<html>").is_err());
     }
 }

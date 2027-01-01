@@ -14,7 +14,7 @@ fn usage() -> ExitCode {
     eprintln!("       getgo-cli mux <video-file> <audio-file> <out-file>  # stream-copy remux");
     eprintln!("       getgo-cli rules-apply <rules.json> <sig-hex> <pubkey-hex>  # Ed25519 OTA apply to cache");
     eprintln!("       getgo-cli rules-rollback  # restore previous cached rules");
-    eprintln!("  sites: Pinterest, YouTube, TikTok, Facebook, Instagram — public links only");
+    eprintln!("  sites: Pinterest, YouTube, TikTok, Facebook, Instagram, Generic web — public links only");
     ExitCode::from(2)
 }
 
@@ -139,6 +139,12 @@ fn main() -> ExitCode {
     if info_only {
         return ExitCode::SUCCESS;
     }
+    let download_client = if info.site == "generic" {
+        HttpClient::generic_with_timeout(&ctx.http.user_agent, 120)
+    } else {
+        ctx.http.clone()
+    };
+    const MAX_DOWNLOAD_BYTES: u64 = 10_000_000_000;
 
     if let Some((v, a)) = info.best_pair_at(max_height) {
         let single = info.download_candidates(max_height).first().copied();
@@ -159,7 +165,7 @@ fn main() -> ExitCode {
             for (stream, dest) in [(v, &vdest), (a, &adest)] {
                 eprintln!("downloading {} {} -> {}", stream.stream_id, format!("{:?}", stream.kind), dest.display());
                 let mut cb = |ev: DownloadEvent| if let DownloadEvent::Done { bytes } = ev { eprintln!("done: {bytes} bytes"); };
-                match getgo_net::download_resume(&ctx.http, &stream.url, dest, &stream.headers, &mut cb) {
+                match getgo_net::download_resume_capped(&download_client, &stream.url, dest, &stream.headers, MAX_DOWNLOAD_BYTES, &mut cb) {
                     Ok(bytes) => eprintln!("saved {} ({bytes} bytes)", dest.display()),
                     Err(e) => { eprintln!("pair download failed {}: {e}", stream.stream_id); return ExitCode::from(1); }
                 }
@@ -216,9 +222,9 @@ fn main() -> ExitCode {
             DownloadEvent::Done { bytes } => eprintln!("done: {bytes} bytes"),
         };
         let result = if stream.kind == StreamKind::Hls {
-            getgo_net::download_hls(&ctx.http, &stream.url, &dest, &stream.headers, &mut on_event)
+            getgo_net::download_hls_capped(&download_client, &stream.url, &dest, &stream.headers, MAX_DOWNLOAD_BYTES, &mut on_event)
         } else {
-            getgo_net::download_resume(&ctx.http, &stream.url, &dest, &stream.headers, &mut on_event)
+            getgo_net::download_resume_capped(&download_client, &stream.url, &dest, &stream.headers, MAX_DOWNLOAD_BYTES, &mut on_event)
         };
         match result {
             Ok(bytes) => { eprintln!("saved {} ({bytes} bytes)", dest.display()); return ExitCode::SUCCESS; }

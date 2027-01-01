@@ -107,8 +107,14 @@ curl http://127.0.0.1:8787/api/health
 
 ### SSRF والبورتات وأسماء الملفات
 
-- روابط واجهة الويب allowlist فقط: TikTok/Pinterest/Facebook/Instagram،
-  HTTPS وبورت 443، بلا credentials. YouTube مرفوض من API الويب.
+- extractors الخاصة أولًا: TikTok/Pinterest/Facebook/Instagram عبر HTTPS
+  وبورت 443. بعدها GenericExtractor للمواقع العامة عبر http/https على
+  البورت القياسي فقط (80/443)، بلا credentials. YouTube مرفوض من API الويب
+  وما يرجعش عبر generic.
+- Generic يقرأ `video/source` و`og:video` وJSON-LD `VideoObject` وروابط
+  mp4/webm/m3u8 الواضحة. HTML حتى 2MB، timeout الاستخراج 15s، و3 redirects
+  كحد أقصى. كل مرشح يُفحص بـRange صغير وContent-Type + magic bytes وسائط
+  فقط قبل قبوله؛ octet-stream أو HTML أو ملف تنفيذي/أرشيف يترفض.
 - كل redirect يُتحقق منه قبل طلبه، وresolver مخصص يرفض أي DNS يرجع
   IP محلي/خاص/link-local/CGNAT/reserved؛ العناوين المتحقق منها هي نفسها
   عناوين الاتصال.
@@ -119,12 +125,13 @@ curl http://127.0.0.1:8787/api/health
 
 ### Zero-Disk Streaming pass-through
 
-- `POST /api/stream-token`: allowlist + Turnstile عند تفعيله + استخراج
+- `POST /api/stream-token`: تحقق URL + Turnstile عند تفعيله + استخراج
   مكاشي، ثم token HMAC-SHA256 صالح 10 دقائق. بيانات stream والheaders
   تبقى على السيرفر، ماشي داخل token.
 - `GET /api/stream?token=...`: تمرير بايتات CDN للزائر مباشرة بلا قرص،
-  Range مدعوم، سقف افتراضي 500MB (`GETGO_STREAM_MAX_BYTES`)،
-  وستريمان متزامنان كحد أقصى.
+  Range مدعوم، سقف تمرير 10GB (`GETGO_STREAM_MAX_BYTES` يقدر ينقصو برك)،
+  وستريمان متزامنان كحد أقصى. generic يعاود فحص Content-Type + magic
+  قبل إرسال أول بايت. job على القرص يبقى داخل quota التخزين الحالية.
 - ملف مباشر واحد فقط؛ HLS أو فيديو+صوت منفصلين يرجعو job+mux.
 - **حد bandwidth صريح**: الـVPS يدفع تحميلًا من CDN ورفعًا للزائر معًا؛
   Zero-Disk يوفر قرصًا وانتظار mux، ما يوفرش bandwidth.
