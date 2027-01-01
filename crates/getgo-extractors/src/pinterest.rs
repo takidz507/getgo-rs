@@ -18,18 +18,47 @@ impl Extractor for PinterestExtractor {
         let strategies = if ctx.rules.sites.pinterest.strategies.is_empty() {
             vec!["page_json".to_string()]
         } else { ctx.rules.sites.pinterest.strategies.clone() };
-        // صفحة واحدة تحمل الاستراتيجيتين (JSON ثم og:video داخل parser)؛
-        // runner يعاود فقط عند Network/429، وما يعاودش عند BotCheck/Auth.
+        // Pinterest يرجّع أحيانًا variant صفحة بلا video_list/og:video لنفس
+        // الرابط العام، وvariant آخر فيه carousel_data. لذلك نشغّل كل
+        // الاستراتيجيات المشروعة بالترتيب (الأصلية ثم canonical النظيفة ثم
+        // إعادة الأصلية)، وrunner يعاود RuleOutdated بـbackoff محدود.
         let (mut info, report) = crate::resilience::run_strategies(
-            "pinterest", &strategies[..1], &ctx.rules.resilience, &ctx.limiter, Some(&ctx.health), true,
-            |_| self.extract_once(url, ctx),
+            "pinterest", &strategies, &ctx.rules.resilience, &ctx.limiter, Some(&ctx.health), true,
+            |strategy| self.extract_once(url, strategy, ctx),
         ).map_err(|(e, _)| e)?;
         info.warnings.push(format!("strategies tried: {:?}", report.attempts.iter().map(|a| format!("{}#{}:{}", a.strategy, a.attempt, a.outcome)).collect::<Vec<_>>()));
         Ok(info)
     }
 }
 impl PinterestExtractor {
-    fn extract_once(&self, url: &str, ctx: &ExtractorContext) -> Result<MediaInfo, ExtractError> {
+    fn extract_once(&self, url: &str, strategy: &str, ctx: &ExtractorContext) -> Result<MediaInfo, ExtractError> {
+        // canonical_page: إذا عرفنا pin id من الرابط نفسه نطلب الصفحة
+        // النظيفة مباشرة؛ وإذا كان pin.it نتبع redirect أولًا ثم نستعمل
+        // final_url لاشتقاق canonical عند غياب بيانات الفيديو.
+        if strategy == "canonical_page" {
+            if let Some(id) = pin_id_from_url(url) {
+                return self.fetch_and_parse(&format!("https://www.pinterest.com/pin/{id}/"), ctx);
+            }
+        }
+        let (body, final_url) = self.fetch_page(url, ctx)?;
+        match parse_pinterest_page(&body, &final_url, &ctx.rules.sites.pinterest.html_json_script_id) {
+            Ok(info) => Ok(info),
+            Err(e) if strategy == "canonical_page" => {
+                let Some(id) = pin_id_from_url(&final_url) else { return Err(e) };
+                let canonical = format!("https://www.pinterest.com/pin/{id}/");
+                if canonical == final_url { return Err(e); }
+                self.fetch_and_parse(&canonical, ctx)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn fetch_and_parse(&self, url: &str, ctx: &ExtractorContext) -> Result<MediaInfo, ExtractError> {
+        let (body, final_url) = self.fetch_page(url, ctx)?;
+        parse_pinterest_page(&body, &final_url, &ctx.rules.sites.pinterest.html_json_script_id)
+    }
+
+    fn fetch_page(&self, url: &str, ctx: &ExtractorContext) -> Result<(String, String), ExtractError> {
         let headers = &ctx.rules.sites.pinterest.headers;
         // ureq يتبع redirects: pin.it -> pinterest.com/pin/<id>/
         let resp = ctx
@@ -49,7 +78,7 @@ impl PinterestExtractor {
         if resp.status != 200 {
             return Err(ExtractError::Network(format!("pinterest HTTP {}", resp.status)));
         }
-        parse_pinterest_page(&resp.body, &resp.final_url, &ctx.rules.sites.pinterest.html_json_script_id)
+        Ok((resp.body, resp.final_url))
     }
 }
 
@@ -142,7 +171,7 @@ fn collect_named_video_lists(v: &Value, out: &mut Vec<Value>) {
     }
 }
 
-fn streams_from_video_list(vl: &Value, seen: &mut HashSet<String>) -> Vec<MediaStream> {
+fn streams_from_video_list(vl: &Value, list_index: usize, seen: &mut HashSet<String>) -> Vec<MediaStream> {
     let mut streams = Vec::new();
     if let Some(obj) = vl.as_object() {
         for (variant, data) in obj {
@@ -152,7 +181,9 @@ fn streams_from_video_list(vl: &Value, seen: &mut HashSet<String>) -> Vec<MediaS
             }
             let is_hls = url.contains(".m3u8") || variant.contains("HLS");
             streams.push(MediaStream {
-                stream_id: variant.clone(),
+                // carousel يقدر يحمل عدة slots بنفس أسماء variants؛
+                // prefix برقم القائمة يخلي stream_id فريدًا بلا خلط.
+                stream_id: format!("{list_index}-{variant}"),
                 kind: if is_hls { StreamKind::Hls } else { StreamKind::Muxed },
                 url: url.to_string(),
                 container: Some(if is_hls { "m3u8".into() } else { "mp4".into() }),
@@ -194,8 +225,8 @@ pub fn parse_pinterest_page(html: &str, final_url: &str, script_id: &str) -> Res
                 collect_video_lists(&data, &mut lists);
                 // صيغ بديلة: v_hlsv4_video_list / videoListMobile
                 collect_named_video_lists(&data, &mut lists);
-                for vl in &lists {
-                    streams.extend(streams_from_video_list(vl, &mut seen));
+                for (index, vl) in lists.iter().enumerate() {
+                    streams.extend(streams_from_video_list(vl, index, &mut seen));
                 }
             }
             Err(e) => warnings.push(format!("script JSON parse failed: {e}")),
@@ -253,6 +284,14 @@ mod tests {
         assert_eq!(info.streams.len(), 2);
         assert!(info.streams.iter().any(|s| s.kind == StreamKind::Hls));
         assert!(info.streams.iter().any(|s| s.height == Some(1280)));
+    }
+    #[test]
+    fn carousel_slots_have_unique_stream_ids() {
+        let html = r#"<script type="application/json">{"resource_response":{"data":{"carousel_data":{"carousel_slots":[{"videos":{"video_list":{"V_720P":{"url":"https://v.pinimg.com/a.mp4","width":720,"height":900}}}},{"videos":{"video_list":{"V_720P":{"url":"https://v.pinimg.com/b.mp4","width":720,"height":900}}}}]}}}}</script>"#;
+        let info = parse_pinterest_page(html, "https://www.pinterest.com/pin/123/", "__PWS_DATA__").unwrap();
+        let ids: HashSet<_> = info.streams.iter().map(|s| &s.stream_id).collect();
+        assert_eq!(info.streams.len(), 2);
+        assert_eq!(ids.len(), 2);
     }
     #[test]
     fn og_video_fallback() {
