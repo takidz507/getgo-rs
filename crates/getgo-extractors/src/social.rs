@@ -310,7 +310,7 @@ pub fn classify_no_media(site: &'static str, body: &str) -> ExtractError {
     if lower.contains("log in") || lower.contains("login")
         || lower.contains("\"is_private\":true") || lower.contains("this account is private")
         || lower.contains("content isn't available") || lower.contains("content is not available") {
-        return ExtractError::AuthRequired { site, detail: "login-wall/private/unavailable page, no public media".into() };
+        return ExtractError::AuthRequired { site, detail: "login-wall shell, no public media in page".into() };
     }
     ExtractError::RuleOutdated { site, detail: "no known media JSON/og:video in page (structure may have changed)".into() }
 }
