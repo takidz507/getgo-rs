@@ -227,11 +227,12 @@ fn handle(mut stream: TcpStream, state: &Arc<State>) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let Some((method, path, headers, body)) = read_request(&mut stream) else { return };
     let ip = visitor_ip(peer, &headers);
-    let (status, ctype, payload): (u16, &str, Vec<u8>) =
+    let (status, ctype, payload, extra_header): (u16, &str, Vec<u8>, Option<String>) =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| route(&method, &path, &body, state, &ip)))
             .unwrap_or_else(|_| json_resp(500, serde_json::json!({"error":"internal error, try again"})));
     let reason = match status { 200 => "OK", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 429 => "Too Many Requests", 500 => "Internal Server Error", _ => "Error" };
-    let head = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n", payload.len());
+    let extra = extra_header.map(|h| format!("{h}\r\n")).unwrap_or_default();
+    let head = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{extra}\r\n", payload.len());
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(&payload);
 }
@@ -272,8 +273,19 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-fn json_resp(status: u16, v: serde_json::Value) -> (u16, &'static str, Vec<u8>) {
-    (status, "application/json; charset=utf-8", serde_json::to_vec(&v).unwrap_or_default())
+fn json_resp(status: u16, v: serde_json::Value) -> (u16, &'static str, Vec<u8>, Option<String>) {
+    (status, "application/json; charset=utf-8", serde_json::to_vec(&v).unwrap_or_default(), None)
+}
+
+fn content_disposition(file_name: &str) -> String {
+    let fallback: String = file_name.chars().map(|c| {
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') { c } else { '_' }
+    }).collect();
+    let fallback = if fallback.trim_matches(|c| c == '.' || c == ' ' || c == '_').is_empty() {
+        "download".to_string()
+    } else { fallback };
+    format!("Content-Disposition: attachment; filename=\"{fallback}\"; filename*=UTF-8''{}",
+        urlencode(file_name))
 }
 
 fn visitor_ip(peer: Option<std::net::IpAddr>, headers: &HashMap<String, String>) -> String {
@@ -323,10 +335,10 @@ fn verify_turnstile(state: &Arc<State>, req: &serde_json::Value, ip: &str) -> Re
     Ok(())
 }
 
-fn route(method: &str, path: &str, body: &str, state: &Arc<State>, ip: &str) -> (u16, &'static str, Vec<u8>) {
+fn route(method: &str, path: &str, body: &str, state: &Arc<State>, ip: &str) -> (u16, &'static str, Vec<u8>, Option<String>) {
     let path = path.split('?').next().unwrap_or(path);
     match (method, path) {
-        ("GET", "/") => (200, "text/html; charset=utf-8", INDEX_HTML.as_bytes().to_vec()),
+        ("GET", "/") => (200, "text/html; charset=utf-8", INDEX_HTML.as_bytes().to_vec(), None),
         ("GET", "/api/health") => { state.cache.run_pending_tasks(); json_resp(200, serde_json::json!({
             "ok": true, "engine": "getgo-rs", "version": env!("CARGO_PKG_VERSION"),
             "sites": ["pinterest", "tiktok", "facebook", "instagram"],
@@ -366,6 +378,9 @@ fn route(method: &str, path: &str, body: &str, state: &Arc<State>, ip: &str) -> 
             let url = req["url"].as_str().unwrap_or("").trim().to_string();
             let quality = req["quality"].as_str().unwrap_or("1080").to_string();
             if url.is_empty() { return json_resp(400, serde_json::json!({"error": "حط رابط أولًا"})); }
+            if let Err(e) = getgo_net::validate_supported_web_url(&url) {
+                return json_resp(400, serde_json::json!({"error": e.to_string()}));
+            }
             match extract_cached(state, &url, &quality) {
                 Ok(info) => json_resp(200, info_json(&info)),
                 Err(e) => json_resp(200, serde_json::json!({"error": e})),
@@ -386,6 +401,9 @@ fn route(method: &str, path: &str, body: &str, state: &Arc<State>, ip: &str) -> 
             let url = req["url"].as_str().unwrap_or("").trim().to_string();
             let quality = req["quality"].as_str().unwrap_or("1080").to_string();
             if url.is_empty() { return json_resp(400, serde_json::json!({"error": "حط رابط أولًا"})); }
+            if let Err(e) = getgo_net::validate_supported_web_url(&url) {
+                return json_resp(400, serde_json::json!({"error": e.to_string()}));
+            }
             let id = { let mut n = state.next_id.lock().unwrap(); let id = *n; *n += 1; id };
             let job = Job { id, url: url.clone(), quality: quality.clone(), status: "queued".into(),
                 title: String::new(), site: String::new(), downloaded: 0, total: None,
@@ -436,19 +454,14 @@ fn route(method: &str, path: &str, body: &str, state: &Arc<State>, ip: &str) -> 
     }
 }
 
-fn serve_file(state: &Arc<State>, id: u64) -> (u16, &'static str, Vec<u8>) {
+fn serve_file(state: &Arc<State>, id: u64) -> (u16, &'static str, Vec<u8>, Option<String>) {
     let job = state.jobs.lock().unwrap().get(&id).cloned();
     let Some(job) = job else { return json_resp(404, serde_json::json!({"error": "job not found"})); };
     let (Some(path), Some(name)) = (job.file_path, job.file_name) else {
         return json_resp(404, serde_json::json!({"error": "file not ready"}));
     };
     match std::fs::read(&path) {
-        Ok(bytes) => {
-            // Content-Disposition يتحط في handle؟ هنا نرجع bytes بنوع عام؛
-            // الاسم يقترحو المتصفح من download attribute في الواجهة.
-            let _ = name;
-            (200, "application/octet-stream", bytes)
-        }
+        Ok(bytes) => (200, "application/octet-stream", bytes, Some(content_disposition(&name))),
         Err(e) => json_resp(404, serde_json::json!({"error": format!("file missing: {e}")})),
     }
 }
@@ -834,6 +847,14 @@ mod tests {
         assert_eq!(normalize_url_key("https://www.facebook.com/watch/?v=789&ref=share"), "facebook:789");
         assert_eq!(cache_key("https://vt.tiktok.com/AbC/", "1080"),
             cache_key("https://vt.tiktok.com/AbC?y=1", "1080p"));
+    }
+
+    #[test]
+    fn content_disposition_preserves_arabic_and_emoji() {
+        let header = content_disposition("فيديو رائع 😀.mp4");
+        assert!(header.contains("filename*=UTF-8''%D9%81"));
+        assert!(header.contains("%F0%9F%98%80.mp4"));
+        assert!(!header.contains('\n'));
     }
 
     #[test]

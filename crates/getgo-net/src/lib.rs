@@ -5,8 +5,11 @@ use getgo_core::DownloadEvent;
 use ureq::ResponseExt;
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::DefaultConnector;
 
 pub const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -22,10 +25,115 @@ fn ne<E: std::fmt::Display>(e: E) -> NetError {
     NetError(e.to_string())
 }
 
+/// IP عام فقط: نرفض loopback/private/link-local/CGNAT/documentation/reserved.
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_multicast()
+                || v4.is_broadcast() || v4.is_documentation() || v4.is_unspecified()
+                || o[0] == 0 || o[0] >= 240
+                || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT 100.64/10
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0/24
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))) // benchmarking
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() { return is_public_ip(IpAddr::V4(v4)); }
+            let seg = v6.segments();
+            !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
+                || (seg[0] & 0xffc0) == 0xfe80 // link local fe80::/10
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation
+                || seg[0] == 0x0100) // discard 100::/64-ish
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct PublicOnlyResolver;
+impl Resolver for PublicOnlyResolver {
+    fn resolve(&self, uri: &ureq::http::Uri, config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout)
+        -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let addrs = DefaultResolver::default().resolve(uri, config, timeout)?;
+        // fail-closed: أي عنوان غير عام في نتيجة DNS يرفض الاتصال كاملًا،
+        // والعناوين المرجعة هي نفسها اللي يتصل بها ureq (بلا إعادة حل).
+        if addrs.iter().any(|addr| !is_public_ip(addr.ip())) {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(addrs)
+    }
+}
+
+fn parse_url_parts(url: &str) -> Result<(String, String, Option<u16>), NetError> {
+    let (scheme, rest) = url.split_once("://")
+        .ok_or_else(|| NetError("blocked URL: missing scheme".into()))?;
+    let scheme = scheme.to_ascii_lowercase();
+    let authority = rest.split(|c| c == '/' || c == '?' || c == '#').next().unwrap_or("");
+    if authority.contains('@') {
+        return Err(NetError("blocked URL: credentials are not allowed".into()));
+    }
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        let (host, tail) = stripped.split_once(']')
+            .ok_or_else(|| NetError("blocked URL: bad IPv6 host".into()))?;
+        let port = tail.strip_prefix(':').map(|v| v.parse::<u16>())
+            .transpose().map_err(|_| NetError("blocked URL: bad port".into()))?;
+        (host.to_ascii_lowercase(), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) =>
+                (host.to_ascii_lowercase(), Some(port.parse::<u16>()
+                    .map_err(|_| NetError("blocked URL: bad port".into()))?)),
+            _ => (authority.to_ascii_lowercase(), None),
+        }
+    };
+    if host.is_empty() || host.contains(char::is_whitespace) {
+        return Err(NetError("blocked URL: bad host".into()));
+    }
+    Ok((scheme, host.trim_end_matches('.').to_string(), port))
+}
+
+/// أي طلب خارجي: HTTPS فقط، بلا credentials، بورت 443 فقط، وhost ماشي IP خاص.
+pub fn validate_public_url(url: &str) -> Result<String, NetError> {
+    let (scheme, host, port) = parse_url_parts(url)?;
+    if scheme != "https" {
+        return Err(NetError("blocked URL: only https is allowed".into()));
+    }
+    if port.map(|p| p != 443).unwrap_or(false) {
+        return Err(NetError("blocked URL: only port 443 is allowed".into()));
+    }
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local")
+        || host.ends_with(".internal") || host.ends_with(".home.arpa") {
+        return Err(NetError("blocked URL: local host".into()));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !is_public_ip(ip) {
+            return Err(NetError("blocked URL: non-public IP".into()));
+        }
+    }
+    Ok(host)
+}
+
+fn host_is(host: &str, domain: &str) -> bool {
+    host == domain || host.ends_with(&format!(".{domain}"))
+}
+
+/// Allowlist روابط المستخدم في واجهة الويب (بلا YouTube، كما قرر تقي).
+pub fn validate_supported_web_url(url: &str) -> Result<&'static str, NetError> {
+    let host = validate_public_url(url)?;
+    let pinterest = host == "pin.it" || host.split('.').any(|part| part == "pinterest");
+    if host_is(&host, "tiktok.com") { return Ok("tiktok"); }
+    if pinterest { return Ok("pinterest"); }
+    if host_is(&host, "facebook.com") || host == "fb.watch" || host == "fb.com" { return Ok("facebook"); }
+    if host_is(&host, "instagram.com") { return Ok("instagram"); }
+    Err(NetError("unsupported URL: only TikTok, Pinterest, Facebook and Instagram public links".into()))
+}
+
 #[derive(Clone)]
 pub struct HttpClient {
     agent: ureq::Agent,
     pub user_agent: String,
+    allow_private: bool,
 }
 
 pub struct HttpResponse {
@@ -55,38 +163,78 @@ impl Default for HttpClient {
 }
 
 impl HttpClient {
-    pub fn with_timeout(user_agent: &str, timeout_secs: u64) -> Self {
-        let mut c = Self::new(user_agent);
+    fn build_agent(timeout_secs: u64, allow_private: bool) -> ureq::Agent {
         let tls = ureq::tls::TlsConfig::builder()
             .root_certs(ureq::tls::RootCerts::PlatformVerifier).build();
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(timeout_secs.max(1))))
-            .http_status_as_error(false).max_redirects(10).tls_config(tls).build();
-        c.agent = ureq::Agent::new_with_config(config);
-        c
+            .http_status_as_error(false)
+            // redirects تتبع يدويًا باش نتحقق من كل hop قبل الاتصال.
+            .max_redirects(0).tls_config(tls).build();
+        if allow_private {
+            ureq::Agent::new_with_config(config)
+        } else {
+            ureq::Agent::with_parts(config, DefaultConnector::default(), PublicOnlyResolver)
+        }
+    }
+    pub fn with_timeout(user_agent: &str, timeout_secs: u64) -> Self {
+        Self { agent: Self::build_agent(timeout_secs, false),
+            user_agent: user_agent.to_string(), allow_private: false }
     }
     pub fn new(user_agent: &str) -> Self {
-        // PlatformVerifier: شهادات النظام (تشمل CA تاع proxy محلي إن وُجدت)،
-        // وهو الاختيار الصحيح ثاني في Android لاحقًا.
-        let tls = ureq::tls::TlsConfig::builder()
-            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-            .build();
-        let config = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(60)))
-            .http_status_as_error(false)
-            .max_redirects(10)
-            .tls_config(tls)
-            .build();
-        HttpClient { agent: ureq::Agent::new_with_config(config), user_agent: user_agent.to_string() }
+        Self::with_timeout(user_agent, 60)
+    }
+    #[cfg(test)]
+    fn new_allowing_private_for_tests(user_agent: &str) -> Self {
+        Self { agent: Self::build_agent(60, true),
+            user_agent: user_agent.to_string(), allow_private: true }
+    }
+    fn validate(&self, url: &str) -> Result<String, NetError> {
+        if self.allow_private {
+            let (_, host, _) = parse_url_parts(url)?;
+            Ok(host)
+        } else {
+            validate_public_url(url)
+        }
+    }
+    /// GET مع تتبع redirects يدويًا والتحقق من كل وجهة قبل طلبها.
+    fn get_validated(&self, url: &str, headers: &HashMap<String, String>,
+        extra_header: Option<(&str, String)>)
+        -> Result<ureq::http::Response<ureq::Body>, NetError> {
+        let mut current = url.to_string();
+        let mut current_headers = headers.clone();
+        for hop in 0..=5 {
+            let host = self.validate(&current)?;
+            let mut req = self.agent.get(&current);
+            if !current_headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
+                req = req.header("User-Agent", &self.user_agent);
+            }
+            for (k, v) in &current_headers { req = req.header(k, v); }
+            if let Some((name, value)) = &extra_header { req = req.header(*name, value); }
+            let resp = req.call().map_err(ne)?;
+            let status = resp.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) && hop < 5 {
+                let Some(location) = resp.headers().get("location")
+                    .and_then(|v| v.to_str().ok()).map(str::to_string) else {
+                    return Ok(resp);
+                };
+                let next = resolve_url(&current, &location);
+                let next_host = self.validate(&next)?;
+                if next_host != host {
+                    // ما نسرّبوش cookies/auth لوجهة أخرى.
+                    current_headers.retain(|k, _| !k.eq_ignore_ascii_case("cookie")
+                        && !k.eq_ignore_ascii_case("authorization"));
+                }
+                current = next;
+                continue;
+            }
+            return Ok(resp);
+        }
+        Err(NetError("blocked URL: too many redirects".into()))
     }
 
     pub fn get_text(&self, url: &str, headers: &HashMap<String, String>) -> Result<HttpResponse, NetError> {
-        let mut req = self.agent.get(url);
-        if !headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
-            req = req.header("User-Agent", &self.user_agent);
-        }
-        for (k, v) in headers { req = req.header(k, v); }
-        let mut resp = req.call().map_err(ne)?;
+        let mut resp = self.get_validated(url, headers, None)?;
         let status = resp.status().as_u16();
         let final_url = resp.get_uri().to_string();
         let headers = collect_headers(&resp);
@@ -95,6 +243,7 @@ impl HttpClient {
     }
 
     pub fn post_form(&self, url: &str, form_body: &str) -> Result<HttpResponse, NetError> {
+        self.validate(url)?;
         let mut resp = self.agent.post(url)
             .header("User-Agent", &self.user_agent)
             .header("Content-Type", "application/x-www-form-urlencoded")
@@ -107,6 +256,7 @@ impl HttpClient {
     }
 
     pub fn post_json(&self, url: &str, json_body: &str, headers: &HashMap<String, String>) -> Result<HttpResponse, NetError> {
+        self.validate(url)?;
         let mut req = self
             .agent
             .post(url)
@@ -157,13 +307,8 @@ pub fn download_resume(
     loop {
         if let Some(t) = total { if downloaded >= t { break; } }
         let end = downloaded + CHUNK - 1;
-        let mut req = client.agent.get(url);
-        if !headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
-            req = req.header("User-Agent", &client.user_agent);
-        }
-        for (k, v) in headers { req = req.header(k, v); }
-        req = req.header("Range", format!("bytes={downloaded}-{end}"));
-        let mut resp = req.call().map_err(ne)?;
+        let mut resp = client.get_validated(url, headers,
+            Some(("Range", format!("bytes={downloaded}-{end}"))))?;
         let status = resp.status().as_u16();
         match status {
             206 => {
@@ -308,11 +453,7 @@ pub fn download_hls(
     on_event(DownloadEvent::Started { total: None, resumed_from: downloaded });
 
     for (i, seg) in segments.iter().enumerate().skip(resumed) {
-        let mut req = client.agent.get(seg).header("User-Agent", &client.user_agent);
-        for (k, v) in headers {
-            req = req.header(k, v);
-        }
-        let mut resp = req.call().map_err(ne)?;
+        let mut resp = client.get_validated(seg, headers, None)?;
         if resp.status().as_u16() != 200 {
             return Err(NetError(format!("HLS segment {i} HTTP {}", resp.status().as_u16())));
         }
@@ -399,7 +540,7 @@ mod tests {
         // .part فيه أول 40000 بايت كأن تحميل سابق تقطع
         std::fs::write(dir.join("file.bin.part"), &payload[..40_000]).unwrap();
 
-        let client = HttpClient::default();
+        let client = HttpClient::new_allowing_private_for_tests(DEFAULT_UA);
         let mut resumed_from = 0u64;
         let n = download_resume(
             &client,
@@ -419,5 +560,22 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), payload);
         assert!(!dir.join("file.bin.part").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ssrf_allowlist_and_public_ip() {
+        assert_eq!(validate_supported_web_url("https://vt.tiktok.com/abc/").unwrap(), "tiktok");
+        assert_eq!(validate_supported_web_url("https://pin.it/abc").unwrap(), "pinterest");
+        assert!(validate_supported_web_url("https://www.youtube.com/watch?v=x").is_err());
+        assert!(validate_supported_web_url("https://127.0.0.1/admin").is_err());
+        assert!(validate_supported_web_url("https://tiktok.com@127.0.0.1/").is_err());
+        assert!(validate_supported_web_url("http://www.tiktok.com/@u/video/1").is_err());
+        assert!(validate_public_url("https://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_public_url("https://[::1]/").is_err());
+        assert!(validate_public_url("https://example.com:8443/").is_err());
+        assert!(!is_public_ip("10.0.0.1".parse().unwrap()));
+        assert!(!is_public_ip("100.64.0.1".parse().unwrap()));
+        assert!(!is_public_ip("fd00::1".parse().unwrap()));
+        assert!(is_public_ip("8.8.8.8".parse().unwrap()));
     }
 }

@@ -104,3 +104,15 @@ curl http://127.0.0.1:8787/api/health
 - القرار الحالي: **ما نلغوش VPS وما ننشروش Workers بلا قرار تقي**.
   أي تجربة لاحقة تكون استخراجًا تجريبيًا محدودًا مع قياس نجاح TikTok
   قبل أي اعتماد.
+
+### SSRF والبورتات وأسماء الملفات
+
+- روابط واجهة الويب allowlist فقط: TikTok/Pinterest/Facebook/Instagram،
+  HTTPS وبورت 443، بلا credentials. YouTube مرفوض من API الويب.
+- كل redirect يُتحقق منه قبل طلبه، وresolver مخصص يرفض أي DNS يرجع
+  IP محلي/خاص/link-local/CGNAT/reserved؛ العناوين المتحقق منها هي نفسها
+  عناوين الاتصال.
+- على VPS الاستماع `127.0.0.1:8787` فقط عبر Cloudflare Tunnel؛
+  ما تعرضش 8787 مباشرة للإنترنت.
+- أسماء الملفات تحافظ على العربية والإيموجي مع حذف التحكم/Bidi،
+  والتنزيل يرسل `Content-Disposition` بـUTF-8 (`filename*`) وfallback ASCII.

@@ -207,18 +207,23 @@ pub enum DownloadEvent {
     Done { bytes: u64 },
 }
 
-/// تنظيف اسم ملف من عنوان الفيديو
+/// تنظيف اسم ملف من عنوان الفيديو مع الحفاظ على العربية والإيموجي.
+/// نحذف فواصل المسار والتحكم وBidi overrides، ونحد الطول بالبايتات.
 pub fn sanitize_filename(title: &str, fallback: &str) -> String {
-    let cleaned: String = title
-        .chars()
-        .map(|c| if "/\\:*?\"<>|".contains(c) || c.is_control() { '_' } else { c })
-        .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
-    let mut out: String = trimmed.chars().take(80).collect();
-    if out.trim().is_empty() {
-        out = fallback.to_string();
+    let cleaned: String = title.chars().map(|c| {
+        if "/\\:*?\"<>|".contains(c) || c.is_control()
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}') {
+            '_'
+        } else { c }
+    }).collect();
+    let trimmed = cleaned.trim().trim_matches(|c| c == '.' || c == ' ');
+    let mut out = String::new();
+    for c in trimmed.chars() {
+        if out.len() + c.len_utf8() > 180 { break; }
+        out.push(c);
     }
-    out
+    let out = out.trim().trim_matches(|c| c == '.' || c == ' ').to_string();
+    if out.is_empty() { fallback.to_string() } else { out }
 }
 
 #[cfg(test)]
@@ -228,6 +233,9 @@ mod tests {
     fn sanitize_works() {
         assert_eq!(sanitize_filename("a/b:c", "x"), "a_b_c");
         assert_eq!(sanitize_filename("  ", "fallback"), "fallback");
+        assert_eq!(sanitize_filename("فيديو رائع 😀", "x"), "فيديو رائع 😀");
+        assert_eq!(sanitize_filename("a\u{202e}b", "x"), "a_b");
+        assert!(sanitize_filename(&"ع".repeat(200), "x").len() <= 180);
     }
     #[test]
     fn best_prefers_muxed() {
