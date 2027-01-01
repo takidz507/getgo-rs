@@ -55,6 +55,12 @@ fn site_rules<'a>(site: &str, ctx: &'a ExtractorContext) -> &'a getgo_rules::Soc
 fn extract_strategy(site: &'static str, strategy: &str, url: &str, ctx: &ExtractorContext)
     -> Result<MediaInfo, ExtractError>
 {
+    if site == "tiktok" && strategy == "canonical" {
+        return tiktok_canonical_strategy(url, ctx);
+    }
+    if site == "tiktok" && strategy == "embed" {
+        return tiktok_embed_strategy(url, ctx);
+    }
     let fetch_url = match (site, strategy) {
         ("instagram", "embed") => instagram_embed_url(url)
             .ok_or_else(|| ExtractError::RuleOutdated { site, detail: "cannot build embed URL".into() })?,
@@ -103,6 +109,90 @@ fn extract_strategy(site: &'static str, strategy: &str, url: &str, ctx: &Extract
     }
 }
 
+/// canonical TikTok: حلّ رابط قصير (vt/vm) لcanonical /@user/video/<id>
+/// بلا params تتبع، ثم اجلب الصفحة العامة من جديد. بلا كوكيز حساب.
+fn tiktok_canonical_strategy(url: &str, ctx: &ExtractorContext) -> Result<MediaInfo, ExtractError> {
+    let headers = &site_rules("tiktok", ctx).headers;
+    // جلب أول يتبع redirect ويعطينا final_url canonical
+    let first = ctx.http.get_text(url, headers)
+        .map_err(|e| ExtractError::Network(e.to_string()))?;
+    if let Some(info) = parse_tiktok_page(&first.body, &first.final_url) {
+        if !info.streams.is_empty() { return Ok(info); }
+    }
+    let canonical = tiktok_canonical_url(&first.final_url)
+        .or_else(|| tiktok_canonical_url(url))
+        .ok_or_else(|| ExtractError::RuleOutdated {
+            site: "tiktok", detail: "cannot resolve canonical video URL from short link".into() })?;
+    if canonical == first.final_url {
+        return Err(classify_no_media("tiktok", &first.body));
+    }
+    extract_strategy("tiktok", "page_json", &canonical, ctx)
+}
+
+pub fn tiktok_canonical_url(url: &str) -> Option<String> {
+    let id = tiktok_id_from_url(url)?;
+    // /@user/video/<id>
+    if let Some(at) = url.find("/@") {
+        let user: String = url[at + 2..].chars()
+            .take_while(|c| *c != '/' && *c != '?' && *c != '#').collect();
+        if !user.is_empty() {
+            return Some(format!("https://www.tiktok.com/@{user}/video/{id}"));
+        }
+    }
+    Some(format!("https://www.tiktok.com/@/video/{id}"))
+}
+
+/// embed/oEmbed TikTok المشروع: oEmbed يثبت أن الفيديو عام ويعطي player،
+/// وصفحة embed/player العامة قد تحمل media. بلا X-Bogus وبلا كوكيز حساب.
+fn tiktok_embed_strategy(url: &str, ctx: &ExtractorContext) -> Result<MediaInfo, ExtractError> {
+    let headers = &site_rules("tiktok", ctx).headers;
+    let mut id = tiktok_id_from_url(url);
+    if id.is_none() {
+        // رابط قصير: حلّ redirect أولًا
+        let first = ctx.http.get_text(url, headers)
+            .map_err(|e| ExtractError::Network(e.to_string()))?;
+        id = tiktok_id_from_url(&first.final_url);
+        if let Some(info) = parse_tiktok_page(&first.body, &first.final_url) {
+            if !info.streams.is_empty() { return Ok(info); }
+        }
+    }
+    let id = id.ok_or_else(|| ExtractError::RuleOutdated {
+        site: "tiktok", detail: "cannot resolve TikTok video id for embed".into() })?;
+    // oEmbed عام
+    let canonical = tiktok_canonical_url(url)
+        .unwrap_or_else(|| format!("https://www.tiktok.com/@/video/{id}"));
+    let oembed_url = format!("https://www.tiktok.com/oembed?url={}", urlencoding(&canonical));
+    let mut oembed_title = String::new();
+    if let Ok(resp) = ctx.http.get_text(&oembed_url, headers) {
+        if resp.status == 200 {
+            if let Ok(json) = serde_json::from_str::<Value>(&resp.body) {
+                oembed_title = json.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            }
+        }
+    }
+    for embed_url in [
+        format!("https://www.tiktok.com/embed/v2/{id}"),
+        format!("https://www.tiktok.com/player/v1/{id}?embed_from=oembed"),
+    ] {
+        if let Ok(resp) = ctx.http.get_text(&embed_url, headers) {
+            if resp.status == 200 {
+                if let Some(mut info) = parse_tiktok_page(&resp.body, &resp.final_url) {
+                    if !info.streams.is_empty() {
+                        if info.title == "TikTok video" && !oembed_title.is_empty() {
+                            info.title = oembed_title.clone();
+                        }
+                        return Ok(info);
+                    }
+                }
+            }
+        }
+    }
+    // نفس detail تاع classify_no_media باش combine يحذف المكرر
+    Err(ExtractError::AuthRequired { site: "tiktok", detail:
+        "TikTok returned the video metadata but withheld the media URL \
+         (long/app-only or login-required video); no public stream without an account".into() })
+}
+
 fn urlencoding(s: &str) -> String {
     s.bytes().map(|b| match b {
         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
@@ -138,6 +228,14 @@ pub fn classify_blocked(site: &'static str, status: u16, body: &str) -> ExtractE
 }
 
 pub fn classify_no_media(site: &'static str, body: &str) -> ExtractError {
+    // TikTok: metadata موجودة (itemStruct) بصح playAddr فارغ = الموقع حجب
+    // رابط الوسائط (فيديو طويل/app-only ولا يطلب حساب)، ماشي login-wall عام.
+    if site == "tiktok" && body.contains("itemStruct")
+        && (body.contains("\"playAddr\":\"\"") || body.contains("\"playAddr\": \"\"")) {
+        return ExtractError::AuthRequired { site, detail:
+            "TikTok returned the video metadata but withheld the media URL \
+             (long/app-only or login-required video); no public stream without an account".into() };
+    }
     let lower = body.to_ascii_lowercase();
     if lower.contains("verify you are human")
         || lower.contains("please complete the security check")
@@ -274,7 +372,18 @@ pub fn parse_tiktok_page(html: &str, final_url: &str) -> Option<MediaInfo> {
             if !streams.is_empty() { break; }
         }
     }
-    // 3) og:video
+    // 3) مسح عام لأي playAddr/downloadAddr غير فارغ في JSON مضمّن آخر
+    if streams.is_empty() {
+        for key in ["playAddr", "downloadAddr"] {
+            for url in json_string_values(html, key) {
+                if url.starts_with("http") {
+                    streams.push(stream(key.into(), url, None, None, None, None,
+                        "https://www.tiktok.com/"));
+                }
+            }
+        }
+    }
+    // 4) og:video
     if streams.is_empty() {
         if let Some(url) = meta_content(html, "og:video") {
             if url.starts_with("http") {
@@ -449,6 +558,17 @@ mod tests {
         assert_eq!(info.id, "ABC123");
         assert_eq!(instagram_embed_url("https://www.instagram.com/p/XYZ/").unwrap(),
             "https://www.instagram.com/reel/XYZ/embed/");
+    }
+    #[test]
+    fn tiktok_canonical_and_withheld_media() {
+        assert_eq!(tiktok_canonical_url(
+            "https://www.tiktok.com/@231.321/video/7725436018064674056?_r=1&_t=ZS-x").unwrap(),
+            "https://www.tiktok.com/@231.321/video/7725436018064674056");
+        let withheld = r#"{"itemStruct":{"id":"1","video":{"playAddr":"","duration":3393}}}"#;
+        let err = classify_no_media("tiktok", withheld);
+        assert_eq!(err.kind(), getgo_core::ErrorKind::AuthRequired);
+        assert!(err.to_string().contains("withheld the media URL"));
+        assert_eq!(err.to_string().matches("auth required").count(), 1);
     }
     #[test]
     fn classification_honest() {

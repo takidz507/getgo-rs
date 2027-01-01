@@ -128,7 +128,19 @@ fn combine(site: &'static str, errors: Vec<ExtractError>) -> ExtractError {
         return ExtractError::RuleOutdated { site, detail: "no strategy configured".into() };
     }
     if errors.len() == 1 { return errors.into_iter().next().unwrap(); }
-    let detail = errors.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(" | ");
+    // detail الداخلي فقط (بلا prefix "auth required for X:") ومع حذف المكرر،
+    // باش الرسالة ما تتكررش كيما "auth required: auth required: ... | auth required: ..."
+    let mut seen = std::collections::HashSet::new();
+    let detail = errors.iter()
+        .map(|e| match e {
+            ExtractError::BotCheck { detail, .. }
+            | ExtractError::AuthRequired { detail, .. }
+            | ExtractError::RuleOutdated { detail, .. }
+            | ExtractError::RateLimited { detail, .. } => detail.clone(),
+            other => other.to_string(),
+        })
+        .filter(|d| seen.insert(d.clone()))
+        .collect::<Vec<_>>().join(" | ");
     // أولوية التشخيص: BotCheck ثم RateLimited ثم AuthRequired ثم آخر خطأ
     if errors.iter().any(|e| e.kind() == ErrorKind::BotCheck) {
         ExtractError::BotCheck { site, detail }
@@ -176,6 +188,17 @@ mod tests {
         }).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::BotCheck);
         assert_eq!(calls.get(), 2); // سقف max_botcheck_strategies، بلا ضرب زائد
+    }
+    #[test]
+    fn combine_dedupes_and_does_not_repeat_prefix() {
+        let strategies = vec!["a".to_string(), "b".to_string()];
+        let (err, _) = run_strategies::<(), _>("tiktok", &strategies, &policy(),
+            &RateLimiter::new(0), None, false, |_| {
+                Err(ExtractError::AuthRequired { site: "tiktok",
+                    detail: "login-wall, no public media".into() })
+            }).unwrap_err();
+        assert_eq!(err.to_string(),
+            "auth required for tiktok: login-wall, no public media");
     }
     #[test]
     fn backoff_caps_and_retry_after() {

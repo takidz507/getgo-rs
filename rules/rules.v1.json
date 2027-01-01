@@ -17,7 +17,7 @@
         "ratelimit_cooldown_secs": 300,
         "timeout_secs": 30
     },
-    "rules_revision": "2027.01.01-4",
+    "rules_revision": "2027.01.01-5",
     "schema_version": 1,
     "sites": {
         "facebook": {
@@ -91,7 +91,8 @@
             ],
             "strategies": [
                 "page_json",
-                "og_video"
+                "canonical",
+                "embed"
             ]
         },
         "youtube": {

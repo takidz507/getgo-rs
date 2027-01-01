@@ -330,8 +330,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("getgo-ota-{}-{:?}", std::process::id(), std::thread::current().id()));
         let cache = dir.join("rules.v1.json");
         store_rules_cache(EMBEDDED_RULES, &cache).unwrap();
-        let updated = EMBEDDED_RULES.replace("2027.01.01-3", "2027.01.02-1")
-            .replace("2027.01.01-4", "2027.01.02-1");
+        let updated = EMBEDDED_RULES.replace(
+            &Rules::embedded().unwrap().rules_revision, "2027.01.02-1");
         let sig_hex = hex_encode(&signing.sign(updated.as_bytes()).to_bytes());
         // توقيع غلط يترفض والcache ما يتبدلش
         let bad_sig = hex_encode(&signing.sign(b"other").to_bytes());
