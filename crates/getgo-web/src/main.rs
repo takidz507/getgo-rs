@@ -1,7 +1,7 @@
 //! getgo-web: موقع GetGo المحلي — server Rust صافي (std TcpListener، بلا framework)
 //! يدمج محرك getgo-rs: info/doctor، اختيار جودة، تحميل مع progress، قائمة مهام، mux.
 //! بلا نشر عام افتراضيًا: يربط 127.0.0.1:8787 (HOST/PORT env للـVPS خلف reverse proxy).
-use getgo_core::{sanitize_filename, DownloadEvent, MediaInfo, StreamKind};
+use getgo_core::{sanitize_filename, DownloadEvent, ExtractError, MediaInfo, PreviewInfo, StreamKind};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use getgo_extractors::{ExtractorContext, ExtractorRegistry};
@@ -75,8 +75,23 @@ impl moka::Expiry<String, MediaInfo> for CacheExpiry {
 }
 
 struct Flight {
-    result: Mutex<Option<Result<MediaInfo, String>>>,
+    result: Mutex<Option<Result<MediaInfo, ExtractFailure>>>,
     done: Condvar,
+}
+
+/// فشل استخراج: PreviewOnly نتيجة مخصصة (بطاقة معاينة)، والباقي رسالة.
+#[derive(Clone)]
+enum ExtractFailure {
+    Preview(PreviewInfo),
+    Message(String),
+}
+impl ExtractFailure {
+    fn message(&self) -> String {
+        match self {
+            ExtractFailure::Preview(p) => p.reason.clone(),
+            ExtractFailure::Message(m) => m.clone(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -186,6 +201,9 @@ struct State {
     downloads: PathBuf,
     hits: Mutex<HashMap<String, Vec<Instant>>>,
     cache: moka::sync::Cache<String, MediaInfo>,
+    /// كاش PreviewOnly: 20 دقيقة (ضمن 15–30) باش ما نعاودوش ضرب Instagram
+    /// لنفس المنشور العام اللي ما عندوش رابط وسائط بلا حساب.
+    preview_cache: moka::sync::Cache<String, PreviewInfo>,
     flights: Mutex<HashMap<String, Arc<Flight>>>,
     cache_stats: CacheStats,
     extract_starts: Mutex<Vec<Instant>>,
@@ -275,6 +293,8 @@ fn main() {
         jobs: Mutex::new(HashMap::new()), next_id: Mutex::new(1), downloads,
         hits: Mutex::new(HashMap::new()),
         cache: moka::sync::Cache::builder().max_capacity(2_000).expire_after(CacheExpiry).build(),
+        preview_cache: moka::sync::Cache::builder().max_capacity(2_000)
+            .time_to_live(Duration::from_secs(20 * 60)).build(),
         flights: Mutex::new(HashMap::new()), cache_stats: CacheStats::default(),
         extract_starts: Mutex::new(Vec::new()), shared_limiter: Mutex::new(None),
         active_files: Mutex::new(HashSet::new()), turnstile,
@@ -608,6 +628,7 @@ fn route(method: &str, path: &str, body: &str, state: &Arc<State>, ip: &str) -> 
                 "active_streams": state.active_streams.load(Ordering::Relaxed),
                 "downloads_bytes": downloads_bytes(&state.downloads),
                 "turnstile_verify_enabled": state.turnstile.enabled(),
+                "preview_cache_entries": state.preview_cache.entry_count(),
                 "cache": { "entries": state.cache.entry_count(),
                     "hits": state.cache_stats.hits.load(Ordering::Relaxed),
                     "misses": state.cache_stats.misses.load(Ordering::Relaxed),
@@ -627,7 +648,8 @@ fn route(method: &str, path: &str, body: &str, state: &Arc<State>, ip: &str) -> 
             }
             match extract_cached(state, &url, &quality) {
                 Ok(info) => json_resp(200, info_json(&info)),
-                Err(e) => json_resp(200, serde_json::json!({"error": e})),
+                Err(ExtractFailure::Preview(p)) => json_resp(200, preview_json(&p)),
+                Err(e) => json_resp(200, serde_json::json!({"error": e.message()})),
             }
         }
         ("POST", "/api/stream-token") => {
@@ -646,7 +668,9 @@ fn route(method: &str, path: &str, body: &str, state: &Arc<State>, ip: &str) -> 
             }
             let info = match extract_cached(state, &url, &quality) {
                 Ok(info) => info,
-                Err(e) => return json_resp(200, serde_json::json!({"error": e})),
+                // PreviewOnly: بطاقة معاينة مباشرة، بلا job وبلا إعادة محاولات.
+                Err(ExtractFailure::Preview(p)) => return json_resp(200, preview_json(&p)),
+                Err(e) => return json_resp(200, serde_json::json!({"error": e.message()})),
             };
             let cap = quality_cap(&quality);
             // pass-through لملف مباشر واحد فقط؛ HLS والزوج المنفصل يبقاو job+mux.
@@ -792,10 +816,24 @@ fn public_text(msg: &str) -> String {
     out.chars().take(500).collect()
 }
 
-fn extract_info(state: &Arc<State>, url: &str, quality: &str) -> Result<MediaInfo, String> {
+fn extract_info(state: &Arc<State>, url: &str, quality: &str) -> Result<MediaInfo, ExtractFailure> {
     let cap = quality_cap(quality);
-    let ctx = make_ctx(state, Some(cap.unwrap_or(2160).min(2160)))?;
-    ExtractorRegistry::new().extract(url, &ctx).map_err(|e| public_text(&e.to_string()))
+    let ctx = make_ctx(state, Some(cap.unwrap_or(2160).min(2160)))
+        .map_err(ExtractFailure::Message)?;
+    ExtractorRegistry::new().extract(url, &ctx).map_err(|e| match e {
+        ExtractError::PreviewOnly(p) => ExtractFailure::Preview(p),
+        other => ExtractFailure::Message(public_text(&other.to_string())),
+    })
+}
+
+fn preview_json(p: &PreviewInfo) -> serde_json::Value {
+    serde_json::json!({
+        "preview_only": true, "downloadable": false,
+        "id": p.id, "site": p.site, "title": public_text(&p.title),
+        "author": p.author, "thumbnail": p.thumbnail,
+        "page_url": p.page_url, "open_url": p.page_url,
+        "reason": p.reason,
+    })
 }
 
 /// مفتاح كاش مستقر: نفس الفيديو بروابط تتبع مختلفة = نفس المفتاح.
@@ -893,11 +931,18 @@ fn global_extract_gate(state: &Arc<State>) -> Result<(), String> {
 }
 
 /// كاش moka + singleflight: 500 طلب لنفس الفيديو = استخراج خارجي واحد.
-fn extract_cached(state: &Arc<State>, url: &str, quality: &str) -> Result<MediaInfo, String> {
+fn extract_cached(state: &Arc<State>, url: &str, quality: &str) -> Result<MediaInfo, ExtractFailure> {
     let key = cache_key(url, quality);
     if let Some(info) = state.cache.get(&key) {
         state.cache_stats.hits.fetch_add(1, Ordering::Relaxed);
         return Ok(info);
+    }
+    // PreviewOnly مخزن 20 دقيقة بمفتاح بلا quality: نفس المنشور = نفس البطاقة
+    // بلا أي طلب جديد نحو Instagram.
+    let preview_key = normalize_url_key(url);
+    if let Some(p) = state.preview_cache.get(&preview_key) {
+        state.cache_stats.hits.fetch_add(1, Ordering::Relaxed);
+        return Err(ExtractFailure::Preview(p));
     }
     let (flight, leader) = {
         let mut flights = state.flights.lock().unwrap();
@@ -916,7 +961,7 @@ fn extract_cached(state: &Arc<State>, url: &str, quality: &str) -> Result<MediaI
         loop {
             if let Some(done) = &*result { return done.clone(); }
             let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() { return Err("busy: extraction timed out, try again".into()); }
+            if left.is_zero() { return Err(ExtractFailure::Message("busy: extraction timed out, try again".into())); }
             let (guard, _) = flight.done.wait_timeout(result, left).unwrap();
             result = guard;
         }
@@ -934,15 +979,19 @@ fn extract_cached(state: &Arc<State>, url: &str, quality: &str) -> Result<MediaI
                 let quality2 = quality.to_string();
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     extract_info(&state2, &url2, &quality2)
-                })).unwrap_or_else(|_| Err("extraction failed internally, try again".into()))
+                })).unwrap_or_else(|_| Err(ExtractFailure::Message("extraction failed internally, try again".into())))
             }
-            Err(e) => Err(e),
+            Err(e) => Err(ExtractFailure::Message(e)),
         }
     };
     if let Ok(info) = &outcome {
         state.cache.insert(key.clone(), info.clone());
         let cap = quality_cap(quality).map(|v| v.to_string()).unwrap_or_else(|| "best".into());
         state.cache.insert(format!("{}:{}|cap={cap}", info.site, info.id), info.clone());
+    }
+    if let Err(ExtractFailure::Preview(p)) = &outcome {
+        state.preview_cache.insert(preview_key.clone(), p.clone());
+        state.preview_cache.insert(format!("{}:{}", p.site, p.id), p.clone());
     }
     {
         let mut result = flight.result.lock().unwrap();
@@ -1034,7 +1083,12 @@ fn run_job(state: &Arc<State>, id: u64, url: String, quality: String) {
         Ok(c) => c, Err(e) => return fail(state, e),
     };
     let info = match extract_cached(state, &url, &quality) {
-        Ok(i) => i, Err(e) => return fail(state, e),
+        Ok(i) => i,
+        Err(ExtractFailure::Preview(p)) => {
+            update_job(state, id, |j| { j.title = p.title.clone(); j.site = p.site.clone(); });
+            return fail(state, format!("preview only: {}", p.reason));
+        }
+        Err(e) => return fail(state, e.message()),
     };
     update_job(state, id, |j| {
         j.title = info.title.clone(); j.site = info.site.clone();

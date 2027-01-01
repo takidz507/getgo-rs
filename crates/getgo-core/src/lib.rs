@@ -122,8 +122,25 @@ impl MediaInfo {
     }
 }
 
+/// نتيجة PreviewOnly مخصصة: المنشور عام ومؤكد (oEmbed) بصح الموقع ما يعطيش
+/// رابط وسائط بلا حساب/جلسة. ماشي خطأ قابل للإعادة: الواجهة تعرض بطاقة
+/// معاينة (عنوان/مؤلف/صورة) وزر فتح في الموقع الأصلي، بلا retries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewInfo {
+    pub id: String,
+    pub site: String,
+    pub title: String,
+    pub author: Option<String>,
+    pub thumbnail: Option<String>,
+    /// رابط المنشور الأصلي لزر "Open on <site>".
+    pub page_url: String,
+    pub reason: String,
+}
+
 #[derive(Debug)]
 pub enum ExtractError {
+    /// معاينة فقط: عام ومؤكد، بلا ملف قابل للتحميل بلا حساب. نهائي، بلا إعادة.
+    PreviewOnly(PreviewInfo),
     UnsupportedUrl(String),
     Network(String),
     /// القواعد ما عادتش تطابق بنية الموقع -> المحرك يقدر يجدد rules ويعاود
@@ -141,6 +158,7 @@ pub enum ExtractError {
 impl fmt::Display for ExtractError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ExtractError::PreviewOnly(p) => write!(f, "preview only for {}: {}", p.site, p.reason),
             ExtractError::UnsupportedUrl(u) => write!(f, "unsupported URL: {u}"),
             ExtractError::Network(e) => write!(f, "network error: {e}"),
             ExtractError::RuleOutdated { site, detail } => {
@@ -164,11 +182,12 @@ impl std::error::Error for ExtractError {}
 
 /// تصنيف موحد قابل للاستعمال في canary/تقارير JSON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ErrorKind { BotCheck, AuthRequired, RuleOutdated, RateLimited, Network, NotFound, UnsupportedUrl, Parse }
+pub enum ErrorKind { PreviewOnly, BotCheck, AuthRequired, RuleOutdated, RateLimited, Network, NotFound, UnsupportedUrl, Parse }
 
 impl ExtractError {
     pub fn kind(&self) -> ErrorKind {
         match self {
+            ExtractError::PreviewOnly(_) => ErrorKind::PreviewOnly,
             ExtractError::BotCheck{..} => ErrorKind::BotCheck,
             ExtractError::AuthRequired{..} => ErrorKind::AuthRequired,
             ExtractError::RuleOutdated{..} => ErrorKind::RuleOutdated,
@@ -183,8 +202,18 @@ impl ExtractError {
         match self {
             ExtractError::BotCheck{site,..}|ExtractError::AuthRequired{site,..}
             |ExtractError::RuleOutdated{site,..}|ExtractError::RateLimited{site,..} => Some(site),
+            ExtractError::PreviewOnly(p) => match p.site.as_str() {
+                "instagram" => Some("instagram"),
+                "facebook" => Some("facebook"),
+                "tiktok" => Some("tiktok"),
+                "pinterest" => Some("pinterest"),
+                _ => None,
+            },
             _ => None,
         }
+    }
+    pub fn preview(&self) -> Option<&PreviewInfo> {
+        match self { ExtractError::PreviewOnly(p) => Some(p), _ => None }
     }
     /// هل إعادة نفس الاستراتيجية بعد انتظار عندها معنى؟ BotCheck/Auth/NotFound/Rule لا.
     pub fn retryable_same_strategy(&self) -> bool {
@@ -196,7 +225,8 @@ impl ExtractError {
     pub fn diagnostics_json(&self) -> serde_json::Value {
         serde_json::json!({"kind": format!("{:?}", self.kind()), "site": self.site(),
             "message": self.to_string(), "retryable_same_strategy": self.retryable_same_strategy(),
-            "retry_after_secs": self.retry_after_secs()})
+            "retry_after_secs": self.retry_after_secs(),
+            "preview": self.preview().map(|p| serde_json::to_value(p).unwrap_or_default())})
     }
 }
 
@@ -229,6 +259,20 @@ pub fn sanitize_filename(title: &str, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_only_is_terminal() {
+        let e = ExtractError::PreviewOnly(PreviewInfo {
+            id: "ABC".into(), site: "instagram".into(), title: "t".into(),
+            author: Some("someone".into()), thumbnail: None,
+            page_url: "https://www.instagram.com/reel/ABC/".into(),
+            reason: "public post, no media URL without an account".into(),
+        });
+        assert_eq!(e.kind(), ErrorKind::PreviewOnly);
+        assert_eq!(e.site(), Some("instagram"));
+        assert!(!e.retryable_same_strategy());
+        assert!(e.preview().is_some());
+        assert!(e.to_string().starts_with("preview only for instagram:"));
+    }
     #[test]
     fn sanitize_works() {
         assert_eq!(sanitize_filename("a/b:c", "x"), "a_b_c");

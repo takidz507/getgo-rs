@@ -137,3 +137,12 @@ curl http://127.0.0.1:8787/api/health
   Zero-Disk يوفر قرصًا وانتظار mux، ما يوفرش bandwidth.
 - سر HMAC من `GETGO_STREAM_SECRET` ‏(32+ حرف) أو ephemeral عند غيابه؛
   التوكنات تبطل عند إعادة تشغيل الخدمة في الحالة الثانية.
+
+### Instagram PreviewOnly
+
+- إذا أكد oEmbed الرسمي أن منشور Instagram عام بصح ما عطاش رابط وسائط،
+  النتيجة `PreviewOnly` مخصصة: بطاقة معاينة (عنوان/مؤلف/صورة oEmbed) وزر
+  **Open on Instagram**، بلا retries وبلا job تحميل.
+- البطاقة تتكاشى 20 دقيقة في الرام بمفتاح المنشور بلا quality، فالطلبات
+  المتكررة لنفس المنشور ما تضربش Instagram من جديد.
+- بلا حسابات، بلا cookies، بلا تجاوز login-wall.

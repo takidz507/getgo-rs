@@ -98,6 +98,11 @@
   th,td{padding:7px 8px;border-bottom:1px solid var(--card-line);text-align:left;font-weight:400}
   th{color:var(--muted)}
   .err{color:var(--danger);line-height:1.8;white-space:pre-wrap;font-size:14.5px}
+  .preview-card{display:flex;gap:16px;align-items:flex-start}
+  .preview-card img{width:128px;aspect-ratio:4/5;object-fit:cover;border-radius:16px;flex:none;background:var(--chip)}
+  .preview-card .author{color:var(--muted);font-size:14px;margin:2px 0 8px}
+  .preview-card .note{color:var(--muted);font-size:14.5px;line-height:1.7;margin:0 0 14px}
+  @media(max-width:640px){.preview-card{flex-direction:column}.preview-card img{width:100%;aspect-ratio:16/10}}
   h2{font-size:19px;font-weight:400;margin:0}
   #jobs{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));gap:12px;margin-top:12px}
   .job{background:var(--card);border:1px solid var(--card-line);border-radius:24px;
@@ -341,6 +346,8 @@ const I18N = {
     singleFile:"The download will be a single file.",
     maxQuality:(site,h,n)=>`${site} · Highest quality ${h}p · ${n} streams`,
     connFail:"Could not connect to the server.", downloadFile:"Download file", bytes:"bytes",
+    openOn:"Open on Instagram",
+    previewNote:"This is a public Instagram post, but Instagram provides no downloadable file without an account. Open it on Instagram instead.",
     status:{queued:"Queued",extracting:"Extracting",downloading:"Downloading",muxing:"Merging audio",done:"Completed",failed:"Failed"}
   },
   ar: {
@@ -360,6 +367,8 @@ const I18N = {
     singleFile:"سيكون التحميل في ملف واحد.",
     maxQuality:(site,h,n)=>`${site} · أعلى جودة ${h}p · ${n} stream`,
     connFail:"تعذّر الاتصال بالخادم.", downloadFile:"تنزيل الملف", bytes:"بايت",
+    openOn:"افتح في Instagram",
+    previewNote:"هذا منشور عام في Instagram، لكن Instagram لا يوفّر ملفًا قابلًا للتحميل دون حساب. افتحه في Instagram بدلًا من ذلك.",
     status:{queued:"في الانتظار",extracting:"جارٍ الاستخراج",downloading:"جارٍ التحميل",muxing:"جارٍ دمج الصوت",done:"اكتمل",failed:"فشل"}
   }
 };
@@ -451,6 +460,17 @@ async function postVerified(path, body){
     }
   }
 }
+function renderPreview(d){
+  const box = $("result"); box.style.display = "block";
+  const thumb = d.thumbnail
+    ? `<img src="${esc(d.thumbnail)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : "";
+  const author = d.author ? `<div class="author">@${esc(d.author)}</div>` : "";
+  box.innerHTML = `<div class="preview-card">${thumb}<div>`+
+    `<div class="title">${esc(d.title || "Instagram post")}</div>${author}`+
+    `<p class="note">${esc(t().previewNote)}</p>`+
+    `<a class="dl" href="${esc(d.open_url || d.page_url)}" target="_blank" rel="noopener noreferrer">${esc(t().openOn)}</a>`+
+    `</div></div>`;
+}
 $("pasteBtn").onclick = async () => {
   try{ $("url").value = (await navigator.clipboard.readText()).trim(); $("url").focus(); }
   catch(e){ $("url").focus(); }
@@ -462,6 +482,7 @@ $("infoBtn").onclick = async () => {
   box.innerHTML = '<p class="small">'+t().checking+'</p>';
   try{
     const d = await postVerified("/api/info", payload());
+    if(d.preview_only){ renderPreview(d); return; }
     if(d.error){ box.innerHTML = '<p class="err">'+esc(d.error)+'</p>'; return; }
     const rows = (d.streams||[]).map(s =>
       `<tr><td>${esc(s.id)}</td><td>${esc(s.kind)}</td><td>${s.width?esc(s.width)+"x"+esc(s.height):"-"}</td>`+
@@ -481,6 +502,7 @@ $("dlBtn").onclick = async () => {
   try{
     // Zero-Disk أولًا لملف مباشر واحد؛ HLS/دمج/حجم كبير يرجع job تلقائيًا.
     const streamed = await postVerified("/api/stream-token", payload());
+    if(streamed.preview_only){ renderPreview(streamed); return; }
     if(streamed.stream_url){
       const a = document.createElement("a");
       a.href = streamed.stream_url;

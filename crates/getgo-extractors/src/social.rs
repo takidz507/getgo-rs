@@ -5,7 +5,7 @@
 //! + og:video + صفحة embed العامة لInstagram/Facebook كاستراتيجية ثانية.
 //! إذا منع الموقع: نصنّف BotCheck/AuthRequired/RateLimited بصراحة وما نتجاوزوش.
 use crate::{host_matches, Extractor, ExtractorContext};
-use getgo_core::{ExtractError, MediaInfo, MediaStream, StreamKind};
+use getgo_core::{ExtractError, MediaInfo, MediaStream, PreviewInfo, StreamKind};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -254,15 +254,23 @@ fn instagram_oembed_strategy(url: &str, ctx: &ExtractorContext) -> Result<MediaI
             }
         }
     }
-    let author = json.get("author_name").and_then(|v| v.as_str()).unwrap_or("");
+    // PreviewOnly (تصميم Neon): منشور عام مؤكد بلا رابط وسائط = نتيجة نهائية
+    // مخصصة ببطاقة معاينة وزر فتح، ماشي خطأ وماشي سبب لإعادة المحاولات.
+    let author = json.get("author_name").and_then(|v| v.as_str())
+        .map(|s| s.trim().trim_start_matches('@').to_string())
+        .filter(|s| !s.is_empty());
     let title: String = json.get("title").and_then(|v| v.as_str()).unwrap_or("")
-        .chars().take(80).collect();
-    Err(ExtractError::AuthRequired { site: "instagram", detail: format!(
-        "Instagram oEmbed confirms a public post{} but returns no media URL; \
-         page/embed returned a login-wall shell without public media — \
-         no download without an account/session",
-        if author.is_empty() { String::new() } else { format!(" by @{author}") },
-    ) + &if title.trim().is_empty() { String::new() } else { format!(" (\"{}\")", title.trim()) } })
+        .chars().take(200).collect();
+    Err(ExtractError::PreviewOnly(PreviewInfo {
+        id: code.clone(),
+        site: "instagram".into(),
+        title: if title.trim().is_empty() { "Instagram post".into() } else { title.trim().to_string() },
+        author,
+        thumbnail: json.get("thumbnail_url").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        page_url: permalink,
+        reason: "Instagram confirms this is a public post but provides no media URL \
+                 without an account/session; open it on Instagram instead".into(),
+    }))
 }
 
 fn instagram_embed_url(url: &str) -> Option<String> {

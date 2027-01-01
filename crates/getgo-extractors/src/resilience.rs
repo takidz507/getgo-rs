@@ -98,8 +98,13 @@ where
                         strategy: strategy.clone(), attempt,
                         outcome: format!("{:?}", e.kind()),
                     });
-                    if let Some(h) = health { h.record_failure(site, strategy, &e, policy); }
                     let kind = e.kind();
+                    if kind == ErrorKind::PreviewOnly {
+                        // نتيجة نهائية مخصصة: بلا retry، بلا استراتيجيات أخرى،
+                        // وبلا تسجيل فشل في circuit breaker (الموقع ما حظرناش).
+                        return Err((e, report));
+                    }
+                    if let Some(h) = health { h.record_failure(site, strategy, &e, policy); }
                     if kind == ErrorKind::BotCheck {
                         botcheck_count += 1;
                         errors.push(e);
@@ -128,6 +133,10 @@ fn combine(site: &'static str, errors: Vec<ExtractError>) -> ExtractError {
         return ExtractError::RuleOutdated { site, detail: "no strategy configured".into() };
     }
     if errors.len() == 1 { return errors.into_iter().next().unwrap(); }
+    // PreviewOnly ما يضيعش في الدمج أبدًا (دفاع إضافي؛ run_strategies يوقفه قبل).
+    if let Some(e) = errors.iter().find(|e| e.kind() == ErrorKind::PreviewOnly) {
+        return ExtractError::PreviewOnly(e.preview().unwrap().clone());
+    }
     // detail الداخلي فقط (بلا prefix "auth required for X:") ومع حذف المكرر،
     // باش الرسالة ما تتكررش كيما "auth required: auth required: ... | auth required: ..."
     let mut seen = std::collections::HashSet::new();
@@ -199,6 +208,29 @@ mod tests {
             }).unwrap_err();
         assert_eq!(err.to_string(),
             "auth required for tiktok: login-wall, no public media");
+    }
+    #[test]
+    fn preview_only_stops_without_retry() {
+        let calls = Cell::new(0);
+        let strategies = vec!["page_json".into(), "oembed".into(), "never".into()];
+        let (err, report) = run_strategies::<(), _>("instagram", &strategies, &policy(),
+            &RateLimiter::new(0), None, true, |s| {
+                calls.set(calls.get() + 1);
+                if s == "oembed" {
+                    Err(ExtractError::PreviewOnly(getgo_core::PreviewInfo {
+                        id: "ABC".into(), site: "instagram".into(), title: "t".into(),
+                        author: None, thumbnail: None,
+                        page_url: "https://www.instagram.com/reel/ABC/".into(),
+                        reason: "public, no media".into(),
+                    }))
+                } else {
+                    Err(ExtractError::AuthRequired { site: "instagram",
+                        detail: "login-wall shell".into() })
+                }
+            }).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PreviewOnly);
+        assert_eq!(calls.get(), 2); // page_json مرة + oembed مرة؛ بلا retry وبلا never
+        assert_eq!(report.attempts.len(), 2);
     }
     #[test]
     fn backoff_caps_and_retry_after() {
