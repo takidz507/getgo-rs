@@ -11,12 +11,20 @@ Environment=HOST=127.0.0.1
 Environment=PORT=8787
 Environment=GETGO_DOWNLOADS=/opt/getgo-rs/downloads
 Environment=GETGO_RULES_CACHE=/opt/getgo-rs/cache/rules.v1.json
+# Turnstile secret يتحط في ملف env بصلاحيات 600، ماشي هنا وماشي في Git:
+EnvironmentFile=-/opt/getgo-rs/getgo-web.env
 ExecStart=/opt/getgo-rs/target/release/getgo-web
 Restart=on-failure
 RestartSec=3
+TimeoutStopSec=20
+KillSignal=SIGTERM
+LimitNOFILE=4096
+MemoryMax=1536M
+TasksMax=256
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
+ProtectHome=true
 ReadWritePaths=/opt/getgo-rs/downloads /opt/getgo-rs/cache
 
 [Install]

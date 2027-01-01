@@ -8,6 +8,7 @@ name = "getgo-web"
 path = "src/main.rs"
 [dependencies]
 serde_json.workspace = true
+moka = { version = "0.12", features = ["sync"] }
 getgo-core = { path = "../getgo-core" }
 getgo-net = { path = "../getgo-net" }
 getgo-extractors = { path = "../getgo-extractors" }

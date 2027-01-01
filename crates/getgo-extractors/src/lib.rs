@@ -9,11 +9,12 @@ pub mod youtube;
 use getgo_core::{ExtractError, MediaInfo};
 use getgo_net::HttpClient;
 use getgo_rules::Rules;
+use std::sync::Arc;
 
 pub struct ExtractorContext {
     pub http: HttpClient,
     pub rules: Rules,
-    pub limiter: resilience::RateLimiter,
+    pub limiter: Arc<resilience::RateLimiter>,
     pub health: resilience::StrategyHealth,
     /// واجهة اختيارية مستقبلية لكوكيز يمدّها المستدعي في الذاكرة فقط.
     /// المحرك ما يخزّنها، ما يطبعها، وما يولّدش SAPISID/auth headers.
@@ -25,7 +26,7 @@ pub struct ExtractorContext {
 
 impl ExtractorContext {
     pub fn new(http: HttpClient, rules: Rules) -> Self {
-        let limiter = resilience::RateLimiter::new(rules.resilience.min_interval_ms_per_site);
+        let limiter = Arc::new(resilience::RateLimiter::new(rules.resilience.min_interval_ms_per_site));
         Self { http, rules, limiter, health: resilience::StrategyHealth::with_file(resilience::StrategyHealth::default_path()), auth_cookies: None, desired_height: Some(1080) }
     }
 }

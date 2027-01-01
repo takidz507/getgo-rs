@@ -293,6 +293,7 @@
     </select>
   </div>
 
+  <div id="turnstileBox" aria-hidden="true"></div>
   <div class="download-zone">
     <button id="dlBtn" type="button">Download</button>
     <button class="ghost" id="infoBtn" type="button" data-i18n="checkLink">Check link</button>
@@ -318,6 +319,7 @@
 
   <p class="sites" id="footerNote"></p>
 </div>
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer></script>
 <script>
 const $ = id => document.getElementById(id);
 const I18N = {
@@ -401,6 +403,53 @@ async function post(path, body){
   const r = await fetch(path, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
   return r.json();
 }
+// Turnstile invisible: يتفعل فقط إذا السيرفر عندو secret ويتحقق فعلًا.
+// بلا secret الموقع يخدم عادي وما نطلبوش token بلا فايدة.
+let turnstileWidget = null, turnstileResolve = null, turnstileEnabled = false;
+async function initTurnstile(){
+  try{
+    const cfg = await (await fetch("/api/config")).json();
+    if(!cfg.turnstile_enabled || !cfg.turnstile_site_key) return;
+    turnstileEnabled = true;
+    const render = () => {
+      if(!window.turnstile || turnstileWidget !== null) return;
+      turnstileWidget = window.turnstile.render("#turnstileBox", {
+        sitekey: cfg.turnstile_site_key, size: "invisible", action: "getgo",
+        callback: token => { if(turnstileResolve) turnstileResolve(token); },
+        "error-callback": () => { if(turnstileResolve) turnstileResolve(""); },
+        "expired-callback": () => { if(turnstileResolve) turnstileResolve(""); }
+      });
+    };
+    render();
+    if(turnstileWidget === null){
+      const timer = setInterval(() => { render(); if(turnstileWidget !== null) clearInterval(timer); }, 250);
+      setTimeout(() => clearInterval(timer), 10000);
+    }
+  }catch(e){ turnstileEnabled = false; }
+}
+initTurnstile();
+async function turnstileToken(){
+  if(!turnstileEnabled) return "";
+  for(let i = 0; i < 40 && turnstileWidget === null; i++)
+    await new Promise(r => setTimeout(r, 250));
+  if(turnstileWidget === null || !window.turnstile) return "";
+  return await new Promise(resolve => {
+    turnstileResolve = resolve;
+    setTimeout(() => resolve(""), 15000);
+    try{ window.turnstile.execute(turnstileWidget); }
+    catch(e){ resolve(""); }
+  });
+}
+async function postVerified(path, body){
+  const token = await turnstileToken();
+  try{ return await post(path, {...body, turnstile_token: token}); }
+  finally{
+    turnstileResolve = null;
+    if(turnstileWidget !== null && window.turnstile){
+      try{ window.turnstile.reset(turnstileWidget); }catch(e){}
+    }
+  }
+}
 $("pasteBtn").onclick = async () => {
   try{ $("url").value = (await navigator.clipboard.readText()).trim(); $("url").focus(); }
   catch(e){ $("url").focus(); }
@@ -411,7 +460,7 @@ $("infoBtn").onclick = async () => {
   $("infoBtn").disabled = true;
   box.innerHTML = '<p class="small">'+t().checking+'</p>';
   try{
-    const d = await post("/api/info", payload());
+    const d = await postVerified("/api/info", payload());
     if(d.error){ box.innerHTML = '<p class="err">'+esc(d.error)+'</p>'; return; }
     const rows = (d.streams||[]).map(s =>
       `<tr><td>${esc(s.id)}</td><td>${esc(s.kind)}</td><td>${s.width?esc(s.width)+"x"+esc(s.height):"-"}</td>`+
@@ -428,7 +477,11 @@ $("infoBtn").onclick = async () => {
 $("dlBtn").onclick = async () => {
   if(!payload().url){ $("result").style.display="block"; $("result").innerHTML='<p class="err">'+t().pasteFirst+'</p>'; return; }
   $("dlBtn").disabled = true;
-  try{ await post("/api/jobs", payload()); await refreshJobs(); }
+  try{
+    const d = await postVerified("/api/jobs", payload());
+    if(d.error){ $("result").style.display="block"; $("result").innerHTML='<p class="err">'+esc(d.error)+'</p>'; }
+    await refreshJobs();
+  }
   finally{ $("dlBtn").disabled = false; }
 };
 

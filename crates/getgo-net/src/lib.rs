@@ -94,6 +94,18 @@ impl HttpClient {
         Ok(HttpResponse { status, final_url, body, headers })
     }
 
+    pub fn post_form(&self, url: &str, form_body: &str) -> Result<HttpResponse, NetError> {
+        let mut resp = self.agent.post(url)
+            .header("User-Agent", &self.user_agent)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .send(form_body).map_err(ne)?;
+        let status = resp.status().as_u16();
+        let final_url = resp.get_uri().to_string();
+        let headers = collect_headers(&resp);
+        let body = resp.body_mut().read_to_string().map_err(ne)?;
+        Ok(HttpResponse { status, final_url, body, headers })
+    }
+
     pub fn post_json(&self, url: &str, json_body: &str, headers: &HashMap<String, String>) -> Result<HttpResponse, NetError> {
         let mut req = self
             .agent

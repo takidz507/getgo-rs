@@ -5,11 +5,13 @@ use getgo_core::{sanitize_filename, DownloadEvent, MediaInfo, StreamKind};
 use getgo_extractors::{ExtractorContext, ExtractorRegistry};
 use getgo_net::HttpClient;
 use getgo_rules::{default_cache_path, load_rules};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 struct Job {
@@ -24,6 +26,7 @@ struct Job {
     message: String,
     file_name: Option<String>,
     file_path: Option<PathBuf>,
+    created_at: Instant,
 }
 impl Job {
     fn json(&self) -> serde_json::Value {
@@ -38,11 +41,63 @@ impl Job {
     }
 }
 
+#[derive(Clone)]
+struct TurnstileConfig {
+    site_key: Option<String>,
+    secret: Option<String>,
+}
+impl TurnstileConfig {
+    fn from_env() -> Self {
+        let clean = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        Self {
+            // Site key عام بطبيعته؛ secret يبقى env على السيرفر فقط وما يتعرضش أبدًا.
+            site_key: clean("GETGO_TURNSTILE_SITE_KEY")
+                .or_else(|| Some("0x4AAAAAAHMyyuxiVVdQDnNo".to_string())),
+            secret: clean("GETGO_TURNSTILE_SECRET"),
+        }
+    }
+    fn enabled(&self) -> bool { self.site_key.is_some() && self.secret.is_some() }
+}
+
+struct CacheExpiry;
+impl moka::Expiry<String, MediaInfo> for CacheExpiry {
+    fn expire_after_create(&self, _key: &String, value: &MediaInfo, _created_at: Instant) -> Option<Duration> {
+        // روابط CDN تاع TikTok قصيرة العمر نسبيًا؛ Pinterest أطول.
+        Some(match value.site.as_str() {
+            "tiktok" => Duration::from_secs(25 * 60),
+            "pinterest" => Duration::from_secs(3 * 60 * 60),
+            "facebook" | "instagram" => Duration::from_secs(60 * 60),
+            _ => Duration::from_secs(30 * 60),
+        })
+    }
+}
+
+struct Flight {
+    result: Mutex<Option<Result<MediaInfo, String>>>,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct CacheStats {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    coalesced: AtomicU64,
+}
+
 struct State {
     jobs: Mutex<HashMap<u64, Job>>,
     next_id: Mutex<u64>,
     downloads: PathBuf,
-    hits: Mutex<HashMap<String, Vec<std::time::Instant>>>,
+    hits: Mutex<HashMap<String, Vec<Instant>>>,
+    cache: moka::sync::Cache<String, MediaInfo>,
+    flights: Mutex<HashMap<String, Arc<Flight>>>,
+    cache_stats: CacheStats,
+    extract_starts: Mutex<Vec<Instant>>,
+    shared_limiter: Mutex<Option<Arc<getgo_extractors::resilience::RateLimiter>>>,
+    active_files: Mutex<HashSet<PathBuf>>,
+    turnstile: TurnstileConfig,
+    started_at: Instant,
+    connections: AtomicUsize,
 }
 fn rate_ok(state:&Arc<State>, ip:&str, kind:&str, max:usize, secs:u64)->bool{
     let key=format!("{ip}:{kind}"); let now=std::time::Instant::now();
@@ -50,16 +105,61 @@ fn rate_ok(state:&Arc<State>, ip:&str, kind:&str, max:usize, secs:u64)->bool{
     v.retain(|t| now.duration_since(*t).as_secs()<secs);
     if v.len()>=max { return false; } v.push(now); true
 }
-fn cleanup_downloads(dir:&std::path::Path){
-    // حذف ملفات أقدم من 24 ساعة عند بدء مهمة جديدة (حد مساحة للاستضافة العامة)
-    if let Ok(rd)=std::fs::read_dir(dir){ for e in rd.flatten(){
-        if let Ok(m)=e.metadata(){ if let Ok(t)=m.modified(){
-            if t.elapsed().map(|d|d.as_secs()>86400).unwrap_or(false){ let _=std::fs::remove_file(e.path()); }
-        }}}
-    }
+fn is_protected(path: &Path, protected: &HashSet<PathBuf>) -> bool {
+    if protected.contains(path) { return true; }
+    // ملف الاستئناف <dest>.part محمي ما دام dest نفسه نشطًا.
+    protected.iter().any(|dest| {
+        let mut part = dest.as_os_str().to_os_string();
+        part.push(".part");
+        Path::new(&part) == path
+    })
 }
-fn downloads_bytes(dir:&std::path::Path)->u64{
-    std::fs::read_dir(dir).map(|rd|rd.flatten().filter_map(|e|e.metadata().ok()).map(|m|m.len()).sum()).unwrap_or(0)
+fn cleanup_downloads(dir: &Path, protected: &HashSet<PathBuf>) {
+    // ملفات مؤقتة (.part ومكونات mux) أقدم من 10 دقائق، ونتائج أقدم من 24 ساعة.
+    // الكاش في الرام ما يتمسحش هنا؛ هو اللي يحمي IP من إعادة ضرب الموقع.
+    if let Ok(rd) = std::fs::read_dir(dir) { for e in rd.flatten() {
+        let path = e.path();
+        if is_protected(&path, protected) { continue; }
+        if let Ok(m) = e.metadata() { if let Ok(t) = m.modified() {
+            let age = t.elapsed().map(|d| d.as_secs()).unwrap_or(0);
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let temporary = name.ends_with(".part") || name.contains(".video.") || name.contains(".audio.");
+            if age > 86_400 || (temporary && age > 600) { let _ = std::fs::remove_file(&path); }
+        }}
+    }}
+}
+fn downloads_bytes(dir: &Path) -> u64 {
+    std::fs::read_dir(dir).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0)
+}
+fn protected_paths(state: &Arc<State>) -> HashSet<PathBuf> {
+    let mut out = state.active_files.lock().unwrap().clone();
+    for job in state.jobs.lock().unwrap().values() {
+        if let Some(path) = &job.file_path { out.insert(path.clone()); }
+    }
+    out
+}
+fn spawn_cleanup(state: Arc<State>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(60));
+        cleanup_downloads(&state.downloads, &protected_paths(&state));
+        // تقليم سجل المهام وعدادات الزوار باش ما يكبروش بلا حد.
+        {
+            let mut jobs = state.jobs.lock().unwrap();
+            jobs.retain(|_, j| matches!(j.status.as_str(), "queued"|"extracting"|"downloading"|"muxing")
+                || j.created_at.elapsed() < Duration::from_secs(86_400));
+            let mut finished: Vec<u64> = jobs.values()
+                .filter(|j| matches!(j.status.as_str(), "done"|"failed")).map(|j| j.id).collect();
+            if finished.len() > 100 {
+                finished.sort_unstable();
+                for id in &finished[..finished.len() - 100] { jobs.remove(id); }
+            }
+        }
+        {
+            let now = Instant::now();
+            let mut hits = state.hits.lock().unwrap();
+            hits.retain(|_, v| { v.retain(|t| now.duration_since(*t) < Duration::from_secs(600)); !v.is_empty() });
+        }
+    });
 }
 
 fn main() {
@@ -68,8 +168,21 @@ fn main() {
     let downloads = std::env::var("GETGO_DOWNLOADS").map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("downloads"));
     std::fs::create_dir_all(&downloads).ok();
-    cleanup_downloads(&downloads);
-    let state = Arc::new(State { jobs: Mutex::new(HashMap::new()), next_id: Mutex::new(1), downloads, hits: Mutex::new(HashMap::new()) });
+    let turnstile = TurnstileConfig::from_env();
+    if !turnstile.enabled() {
+        eprintln!("Turnstile verify disabled: GETGO_TURNSTILE_SECRET is not set on the server");
+    }
+    let state = Arc::new(State {
+        jobs: Mutex::new(HashMap::new()), next_id: Mutex::new(1), downloads,
+        hits: Mutex::new(HashMap::new()),
+        cache: moka::sync::Cache::builder().max_capacity(2_000).expire_after(CacheExpiry).build(),
+        flights: Mutex::new(HashMap::new()), cache_stats: CacheStats::default(),
+        extract_starts: Mutex::new(Vec::new()), shared_limiter: Mutex::new(None),
+        active_files: Mutex::new(HashSet::new()), turnstile,
+        started_at: Instant::now(), connections: AtomicUsize::new(0),
+    });
+    cleanup_downloads(&state.downloads, &HashSet::new());
+    spawn_cleanup(state.clone());
     let listener = TcpListener::bind((host.as_str(), port))
         .unwrap_or_else(|e| panic!("bind {host}:{port} failed: {e}"));
     eprintln!("GetGo web: http://{host}:{port}  (downloads: {})", state.downloads.display());
@@ -82,10 +195,14 @@ fn main() {
     }
 }
 
-fn make_ctx(desired_height: Option<u32>) -> Result<ExtractorContext, String> {
+fn make_ctx(state: &Arc<State>, desired_height: Option<u32>) -> Result<ExtractorContext, String> {
     let loaded = load_rules(None, Some(&default_cache_path())).map_err(|e| e.to_string())?;
     let http = HttpClient::with_timeout(getgo_net::DEFAULT_UA, loaded.rules.resilience.timeout_secs);
     let mut ctx = ExtractorContext::new(http, loaded.rules);
+    // RateLimiter واحد مشترك بين كل الطلبات، ماشي واحد جديد لكل استخراج.
+    let interval = ctx.rules.resilience.min_interval_ms_per_site;
+    ctx.limiter = state.shared_limiter.lock().unwrap()
+        .get_or_insert_with(|| Arc::new(getgo_extractors::resilience::RateLimiter::new(interval))).clone();
     ctx.desired_height = desired_height;
     Ok(ctx)
 }
@@ -94,17 +211,32 @@ fn quality_cap(q: &str) -> Option<u32> {
 }
 
 fn handle(mut stream: TcpStream, state: &Arc<State>) {
-    let ip = stream.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "unknown".into());
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
-    let Some((method, path, body)) = read_request(&mut stream) else { return };
-    let (status, ctype, payload): (u16, &str, Vec<u8>) = route(&method, &path, &body, state, &ip);
-    let reason = match status { 200 => "OK", 400 => "Bad Request", 404 => "Not Found", 429 => "Too Many Requests", _ => "Error" };
+    // سقف اتصالات متزامنة: عطل/إغراق اتصال ما يطيحش باقي الخدمة.
+    if state.connections.fetch_add(1, Ordering::Relaxed) >= 128 {
+        state.connections.fetch_sub(1, Ordering::Relaxed);
+        let payload = br#"{"error":"busy"}"#;
+        let _ = stream.write_all(format!("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload.len()).as_bytes());
+        let _ = stream.write_all(payload);
+        return;
+    }
+    struct ConnGuard(Arc<State>);
+    impl Drop for ConnGuard { fn drop(&mut self) { self.0.connections.fetch_sub(1, Ordering::Relaxed); } }
+    let _guard = ConnGuard(state.clone());
+    let peer = stream.peer_addr().map(|a| a.ip()).ok();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let Some((method, path, headers, body)) = read_request(&mut stream) else { return };
+    let ip = visitor_ip(peer, &headers);
+    let (status, ctype, payload): (u16, &str, Vec<u8>) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| route(&method, &path, &body, state, &ip)))
+            .unwrap_or_else(|_| json_resp(500, serde_json::json!({"error":"internal error, try again"})));
+    let reason = match status { 200 => "OK", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 429 => "Too Many Requests", 500 => "Internal Server Error", _ => "Error" };
     let head = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n", payload.len());
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(&payload);
 }
 
-fn read_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
+fn read_request(stream: &mut TcpStream) -> Option<(String, String, HashMap<String, String>, String)> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
     let header_end;
@@ -121,10 +253,11 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
     let mut parts = first.split_whitespace();
     let method = parts.next()?.to_string();
     let path = parts.next()?.to_string();
-    let content_length: usize = lines
+    let headers: HashMap<String, String> = lines
         .filter_map(|l| l.split_once(':'))
-        .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.trim().parse().ok()).unwrap_or(0);
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
+    let content_length: usize = headers.get("content-length")
+        .and_then(|v| v.parse().ok()).unwrap_or(0);
     if content_length > 65536 { return None; }
     let mut body = buf[header_end..].to_vec();
     while body.len() < content_length {
@@ -133,7 +266,7 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
         body.extend_from_slice(&tmp[..n]);
     }
     body.truncate(content_length);
-    Some((method, path, String::from_utf8_lossy(&body).to_string()))
+    Some((method, path, headers, String::from_utf8_lossy(&body).to_string()))
 }
 fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
@@ -143,44 +276,133 @@ fn json_resp(status: u16, v: serde_json::Value) -> (u16, &'static str, Vec<u8>) 
     (status, "application/json; charset=utf-8", serde_json::to_vec(&v).unwrap_or_default())
 }
 
+fn visitor_ip(peer: Option<std::net::IpAddr>, headers: &HashMap<String, String>) -> String {
+    // خلف Cloudflare Tunnel الاتصال المحلي peer=127.0.0.1، والزائر الحقيقي في
+    // CF-Connecting-IP. ما نثقوش في الهيدر إلا إذا peer محلي (proxy تاعنا).
+    if peer.map(|ip| ip.is_loopback()).unwrap_or(false) {
+        for key in ["cf-connecting-ip", "x-forwarded-for"] {
+            if let Some(value) = headers.get(key) {
+                let candidate = value.split(',').next().unwrap_or("").trim();
+                if candidate.parse::<std::net::IpAddr>().is_ok() { return candidate.to_string(); }
+            }
+        }
+    }
+    peer.map(|ip| ip.to_string()).unwrap_or_else(|| "unknown".into())
+}
+
+fn urlencode(value: &str) -> String {
+    let mut out = String::new();
+    for b in value.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn verify_turnstile(state: &Arc<State>, req: &serde_json::Value, ip: &str) -> Result<(), String> {
+    if !state.turnstile.enabled() { return Ok(()); }
+    let token = req["turnstile_token"].as_str().unwrap_or("").trim();
+    if token.is_empty() || token.len() > 4096 { return Err("verification required".into()); }
+    let secret = state.turnstile.secret.as_deref().unwrap_or_default();
+    let body = format!("secret={}&response={}&remoteip={}",
+        urlencode(secret), urlencode(token), urlencode(ip));
+    let client = HttpClient::with_timeout(getgo_net::DEFAULT_UA, 10);
+    let resp = client.post_form("https://challenges.cloudflare.com/turnstile/v0/siteverify", &body)
+        .map_err(|_| "verification unavailable, try again".to_string())?;
+    let data: serde_json::Value = serde_json::from_str(&resp.body).unwrap_or_default();
+    if resp.status != 200 || data["success"].as_bool() != Some(true) {
+        return Err("verification failed, try again".into());
+    }
+    if let Some(hostname) = data["hostname"].as_str() {
+        if !matches!(hostname, "getgo.page" | "www.getgo.page" | "localhost" | "127.0.0.1") {
+            return Err("verification failed, try again".into());
+        }
+    }
+    Ok(())
+}
+
 fn route(method: &str, path: &str, body: &str, state: &Arc<State>, ip: &str) -> (u16, &'static str, Vec<u8>) {
     let path = path.split('?').next().unwrap_or(path);
     match (method, path) {
         ("GET", "/") => (200, "text/html; charset=utf-8", INDEX_HTML.as_bytes().to_vec()),
-        ("GET", "/api/health") => json_resp(200, serde_json::json!({
+        ("GET", "/api/health") => { state.cache.run_pending_tasks(); json_resp(200, serde_json::json!({
             "ok": true, "engine": "getgo-rs", "version": env!("CARGO_PKG_VERSION"),
             "sites": ["pinterest", "tiktok", "facebook", "instagram"],
-            "zero_ytdlp": true, "zero_python": true })),
+            "zero_ytdlp": true, "zero_python": true,
+            "turnstile_enabled": state.turnstile.enabled(),
+            "cache": { "entries": state.cache.entry_count(),
+                "hits": state.cache_stats.hits.load(Ordering::Relaxed),
+                "misses": state.cache_stats.misses.load(Ordering::Relaxed),
+                "coalesced": state.cache_stats.coalesced.load(Ordering::Relaxed) } })) },
+        ("GET", "/api/config") => json_resp(200, serde_json::json!({
+            "turnstile_enabled": state.turnstile.enabled(),
+            "turnstile_site_key": if state.turnstile.enabled() { state.turnstile.site_key.clone() } else { None } })),
+        ("GET", "/api/status") => {
+            state.cache.run_pending_tasks();
+            let jobs = state.jobs.lock().unwrap();
+            let count = |names: &[&str]| jobs.values().filter(|j| names.contains(&j.status.as_str())).count();
+            json_resp(200, serde_json::json!({
+                "ok": true, "engine": "getgo-rs", "version": env!("CARGO_PKG_VERSION"),
+                "uptime_secs": state.started_at.elapsed().as_secs(),
+                "sites": ["pinterest", "tiktok", "facebook", "instagram"],
+                "jobs": { "active": count(&["queued","extracting","downloading","muxing"]),
+                    "done": count(&["done"]), "failed": count(&["failed"]) },
+                "connections": state.connections.load(Ordering::Relaxed),
+                "downloads_bytes": downloads_bytes(&state.downloads),
+                "turnstile_verify_enabled": state.turnstile.enabled(),
+                "cache": { "entries": state.cache.entry_count(),
+                    "hits": state.cache_stats.hits.load(Ordering::Relaxed),
+                    "misses": state.cache_stats.misses.load(Ordering::Relaxed),
+                    "coalesced": state.cache_stats.coalesced.load(Ordering::Relaxed) } }))
+        }
         ("POST", "/api/info") => {
-            if !rate_ok(state, ip, "info", 20, 60) { return json_resp(429, serde_json::json!({"error":"rate limited"})); }
+            if !rate_ok(state, ip, "info", 10, 60) { return json_resp(429, serde_json::json!({"error":"rate limited"})); }
             let req: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            if let Err(e) = verify_turnstile(state, &req, ip) {
+                return json_resp(403, serde_json::json!({"error": e}));
+            }
             let url = req["url"].as_str().unwrap_or("").trim().to_string();
             let quality = req["quality"].as_str().unwrap_or("1080").to_string();
             if url.is_empty() { return json_resp(400, serde_json::json!({"error": "حط رابط أولًا"})); }
-            match extract_info(&url, &quality) {
+            match extract_cached(state, &url, &quality) {
                 Ok(info) => json_resp(200, info_json(&info)),
                 Err(e) => json_resp(200, serde_json::json!({"error": e})),
             }
         }
         ("POST", "/api/jobs") => {
             if !rate_ok(state, ip, "jobs", 5, 600) { return json_resp(429, serde_json::json!({"error":"rate limited: max 5 jobs / 10 min"})); }
-            cleanup_downloads(&state.downloads);
+            let req: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            if let Err(e) = verify_turnstile(state, &req, ip) {
+                return json_resp(403, serde_json::json!({"error": e}));
+            }
+            cleanup_downloads(&state.downloads, &protected_paths(state));
             if downloads_bytes(&state.downloads) > 2_000_000_000 { return json_resp(429, serde_json::json!({"error":"storage quota full, try later"})); }
             {
                 let active = state.jobs.lock().unwrap().values().filter(|j| matches!(j.status.as_str(),"queued"|"extracting"|"downloading"|"muxing")).count();
                 if active >= 2 { return json_resp(429, serde_json::json!({"error":"busy: max 2 concurrent jobs"})); }
             }
-            let req: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
             let url = req["url"].as_str().unwrap_or("").trim().to_string();
             let quality = req["quality"].as_str().unwrap_or("1080").to_string();
             if url.is_empty() { return json_resp(400, serde_json::json!({"error": "حط رابط أولًا"})); }
             let id = { let mut n = state.next_id.lock().unwrap(); let id = *n; *n += 1; id };
             let job = Job { id, url: url.clone(), quality: quality.clone(), status: "queued".into(),
                 title: String::new(), site: String::new(), downloaded: 0, total: None,
-                message: "في الانتظار".into(), file_name: None, file_path: None };
+                message: "في الانتظار".into(), file_name: None, file_path: None, created_at: Instant::now() };
             state.jobs.lock().unwrap().insert(id, job.clone());
             let state2 = state.clone();
-            std::thread::spawn(move || run_job(&state2, id, url, quality));
+            std::thread::spawn(move || {
+                let state3 = state2.clone();
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(&state2, id, url, quality))).is_err() {
+                    update_job(&state3, id, |j| {
+                        if matches!(j.status.as_str(), "queued"|"extracting"|"downloading"|"muxing") {
+                            j.status = "failed".into();
+                            j.message = "internal error, try again".into();
+                        }
+                    });
+                }
+            });
             json_resp(200, job.json())
         }
         ("GET", "/api/jobs") => {
@@ -192,7 +414,7 @@ fn route(method: &str, path: &str, body: &str, state: &Arc<State>, ip: &str) -> 
             if std::env::var("GETGO_ENABLE_CANARY").ok().as_deref() != Some("1") {
                 return json_resp(404, serde_json::json!({"error":"not found"}));
             }
-            json_resp(200, run_canary())
+            json_resp(200, run_canary(state))
         }
         _ => {
             if method == "GET" {
@@ -248,10 +470,153 @@ fn public_text(msg: &str) -> String {
     out.chars().take(500).collect()
 }
 
-fn extract_info(url: &str, quality: &str) -> Result<MediaInfo, String> {
+fn extract_info(state: &Arc<State>, url: &str, quality: &str) -> Result<MediaInfo, String> {
     let cap = quality_cap(quality);
-    let ctx = make_ctx(Some(cap.unwrap_or(2160).min(2160)))?;
+    let ctx = make_ctx(state, Some(cap.unwrap_or(2160).min(2160)))?;
     ExtractorRegistry::new().extract(url, &ctx).map_err(|e| public_text(&e.to_string()))
+}
+
+/// مفتاح كاش مستقر: نفس الفيديو بروابط تتبع مختلفة = نفس المفتاح.
+/// الروابط القصيرة تبقى بمفتاح كودها (حلّها يحتاج طلبًا خارجيًا)، وبعد أول
+/// استخراج نزيد alias site:id باش الرابط canonical يلقى نفس النتيجة.
+fn normalize_url_key(raw: &str) -> String {
+    let raw = raw.trim();
+    let without_fragment = raw.split('#').next().unwrap_or(raw);
+    let (base, query) = match without_fragment.split_once('?') {
+        Some((b, q)) => (b, q),
+        None => (without_fragment, ""),
+    };
+    let rest = base.split("://").nth(1).unwrap_or(base);
+    let (host_raw, path_raw) = match rest.split_once('/') {
+        Some((h, p)) => (h, p),
+        None => (rest, ""),
+    };
+    let host = host_raw.rsplit('@').next().unwrap_or(host_raw)
+        .split(':').next().unwrap_or("").to_ascii_lowercase();
+    let host = host.strip_prefix("www.").or_else(|| host.strip_prefix("m."))
+        .unwrap_or(&host).to_string();
+    let segments: Vec<&str> = path_raw.split('/').filter(|v| !v.is_empty()).collect();
+    let query_value = |name: &str| query.split('&').filter_map(|pair| pair.split_once('='))
+        .find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+    let id_after = |names: &[&str]| segments.windows(2)
+        .find(|w| names.contains(&w[0])).map(|w| w[1].to_string());
+
+    if host == "tiktok.com" || host.ends_with(".tiktok.com") {
+        if let Some(id) = id_after(&["video", "photo"]) { return format!("tiktok:{id}"); }
+    }
+    if host == "vt.tiktok.com" || host == "vm.tiktok.com" {
+        if let Some(code) = segments.first() { return format!("tiktok-short:{code}"); }
+    }
+    if host == "pinterest.com" || host.ends_with(".pinterest.com") || host.starts_with("pinterest.") {
+        if let Some(id) = id_after(&["pin"]) { return format!("pinterest:{id}"); }
+    }
+    if host == "pin.it" {
+        if let Some(code) = segments.first() { return format!("pinterest-short:{code}"); }
+    }
+    if host == "instagram.com" || host.ends_with(".instagram.com") {
+        if let Some(id) = id_after(&["reel", "reels", "p", "tv"]) { return format!("instagram:{id}"); }
+    }
+    if host == "facebook.com" || host.ends_with(".facebook.com") || host == "fb.watch" || host == "fb.com" {
+        if let Some(id) = query_value("v") { return format!("facebook:{id}"); }
+        if let Some(id) = id_after(&["videos", "reel", "reels", "watch"]) { return format!("facebook:{id}"); }
+        if host == "fb.watch" || host == "fb.com" {
+            if let Some(code) = segments.first() { return format!("facebook-short:{code}"); }
+        }
+    }
+    // fallback: host+path بلا query تتبع (مع إبقاء v تاع Facebook إن وجد)
+    let path = segments.join("/");
+    match query_value("v") {
+        Some(v) => format!("{host}/{path}?v={v}"),
+        None => format!("{host}/{path}"),
+    }
+}
+
+fn cache_key(url: &str, quality: &str) -> String {
+    let cap = quality_cap(quality).map(|v| v.to_string()).unwrap_or_else(|| "best".into());
+    format!("{}|cap={cap}", normalize_url_key(url))
+}
+
+/// سقف عالمي: بدايتا استخراج/ثانية كحد أقصى نحو كل المواقع، مع انتظار قصير.
+fn global_extract_gate(state: &Arc<State>) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let wait = {
+            let mut starts = state.extract_starts.lock().unwrap();
+            let now = Instant::now();
+            starts.retain(|t| now.duration_since(*t) < Duration::from_secs(1));
+            if starts.len() < 2 {
+                starts.push(now);
+                return Ok(());
+            }
+            starts.iter().min().map(|oldest| Duration::from_secs(1)
+                .saturating_sub(now.duration_since(*oldest))).unwrap_or(Duration::from_millis(50))
+        };
+        if Instant::now() + wait > deadline {
+            return Err("busy: extraction queue full, try again shortly".into());
+        }
+        std::thread::sleep(wait.max(Duration::from_millis(10)));
+    }
+}
+
+/// كاش moka + singleflight: 500 طلب لنفس الفيديو = استخراج خارجي واحد.
+fn extract_cached(state: &Arc<State>, url: &str, quality: &str) -> Result<MediaInfo, String> {
+    let key = cache_key(url, quality);
+    if let Some(info) = state.cache.get(&key) {
+        state.cache_stats.hits.fetch_add(1, Ordering::Relaxed);
+        return Ok(info);
+    }
+    let (flight, leader) = {
+        let mut flights = state.flights.lock().unwrap();
+        if let Some(existing) = flights.get(&key) {
+            (existing.clone(), false)
+        } else {
+            let flight = Arc::new(Flight { result: Mutex::new(None), done: Condvar::new() });
+            flights.insert(key.clone(), flight.clone());
+            (flight, true)
+        }
+    };
+    if !leader {
+        state.cache_stats.coalesced.fetch_add(1, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let mut result = flight.result.lock().unwrap();
+        loop {
+            if let Some(done) = &*result { return done.clone(); }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() { return Err("busy: extraction timed out, try again".into()); }
+            let (guard, _) = flight.done.wait_timeout(result, left).unwrap();
+            result = guard;
+        }
+    }
+    // القائد: يعيد فحص الكاش (طلب سابق ربما ملأه) ثم يستخرج مرة واحدة.
+    let outcome = if let Some(info) = state.cache.get(&key) {
+        state.cache_stats.hits.fetch_add(1, Ordering::Relaxed);
+        Ok(info)
+    } else {
+        state.cache_stats.misses.fetch_add(1, Ordering::Relaxed);
+        match global_extract_gate(state) {
+            Ok(()) => {
+                let state2 = state.clone();
+                let url2 = url.to_string();
+                let quality2 = quality.to_string();
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    extract_info(&state2, &url2, &quality2)
+                })).unwrap_or_else(|_| Err("extraction failed internally, try again".into()))
+            }
+            Err(e) => Err(e),
+        }
+    };
+    if let Ok(info) = &outcome {
+        state.cache.insert(key.clone(), info.clone());
+        let cap = quality_cap(quality).map(|v| v.to_string()).unwrap_or_else(|| "best".into());
+        state.cache.insert(format!("{}:{}|cap={cap}", info.site, info.id), info.clone());
+    }
+    {
+        let mut result = flight.result.lock().unwrap();
+        *result = Some(outcome.clone());
+    }
+    state.flights.lock().unwrap().remove(&key);
+    flight.done.notify_all();
+    outcome
 }
 
 fn info_json(info: &MediaInfo) -> serde_json::Value {
@@ -275,17 +640,35 @@ fn update_job(state: &Arc<State>, id: u64, f: impl FnOnce(&mut Job)) {
     if let Some(job) = state.jobs.lock().unwrap().get_mut(&id) { f(job); }
 }
 
+struct ActiveFiles {
+    state: Arc<State>,
+    paths: Vec<PathBuf>,
+}
+impl ActiveFiles {
+    fn new(state: &Arc<State>) -> Self { Self { state: state.clone(), paths: Vec::new() } }
+    fn add(&mut self, path: &Path) {
+        self.state.active_files.lock().unwrap().insert(path.to_path_buf());
+        self.paths.push(path.to_path_buf());
+    }
+}
+impl Drop for ActiveFiles {
+    fn drop(&mut self) {
+        let mut active = self.state.active_files.lock().unwrap();
+        for path in &self.paths { active.remove(path); }
+    }
+}
+
 fn run_job(state: &Arc<State>, id: u64, url: String, quality: String) {
     let fail = |state: &Arc<State>, msg: String| update_job(state, id, |j| {
         j.status = "failed".into(); j.message = public_text(&msg);
     });
     update_job(state, id, |j| { j.status = "extracting".into(); j.message = "نستخرج معلومات الفيديو".into(); });
     let cap = quality_cap(&quality);
-    let ctx = match make_ctx(Some(cap.unwrap_or(2160).min(2160))) {
+    let ctx = match make_ctx(state, Some(cap.unwrap_or(2160).min(2160))) {
         Ok(c) => c, Err(e) => return fail(state, e),
     };
-    let info = match ExtractorRegistry::new().extract(&url, &ctx) {
-        Ok(i) => i, Err(e) => return fail(state, e.to_string()),
+    let info = match extract_cached(state, &url, &quality) {
+        Ok(i) => i, Err(e) => return fail(state, e),
     };
     update_job(state, id, |j| {
         j.title = info.title.clone(); j.site = info.site.clone();
@@ -293,6 +676,7 @@ fn run_job(state: &Arc<State>, id: u64, url: String, quality: String) {
     });
     let stem = sanitize_filename(&info.title, &info.id);
     let dir = state.downloads.clone();
+    let mut active_files = ActiveFiles::new(state);
     let progress = |state: &Arc<State>, base: u64| {
         let state = state.clone();
         move |ev: DownloadEvent| match ev {
@@ -313,6 +697,7 @@ fn run_job(state: &Arc<State>, id: u64, url: String, quality: String) {
         };
         let ext = a.container.as_deref().unwrap_or("m4a");
         let dest = state.downloads.join(format!("{stem}.{ext}"));
+        active_files.add(&dest);
         let mut cb = progress(state, 0);
         return match getgo_net::download_resume(&ctx.http, &a.url, &dest, &a.headers, &mut cb) {
             Ok(bytes) => update_job(state, id, |j| {
@@ -334,6 +719,8 @@ fn run_job(state: &Arc<State>, id: u64, url: String, quality: String) {
             let aext = a.container.as_deref().unwrap_or("m4a");
             let vdest = dir.join(format!("{stem}.{}p.video.{vext}", v.height.unwrap_or(0)));
             let adest = dir.join(format!("{stem}.audio.{aext}"));
+            active_files.add(&vdest);
+            active_files.add(&adest);
             let mut base = 0u64;
             for stream in [v, a] {
                 let dest = if stream.stream_id == v.stream_id { &vdest } else { &adest };
@@ -346,6 +733,7 @@ fn run_job(state: &Arc<State>, id: u64, url: String, quality: String) {
             update_job(state, id, |j| { j.status = "muxing".into(); j.message = "ندمج الفيديو والصوت (stream-copy)".into(); });
             let container = MediaInfo::pair_container(v, a);
             let muxed = dir.join(format!("{stem}.{}p.{container}", v.height.unwrap_or(0)));
+            active_files.add(&muxed);
             let mux_result = (|| -> Result<getgo_postproc::MuxReport, String> {
                 let vb = std::fs::read(&vdest).map_err(|e| e.to_string())?;
                 let ab = std::fs::read(&adest).map_err(|e| e.to_string())?;
@@ -386,6 +774,7 @@ fn run_job(state: &Arc<State>, id: u64, url: String, quality: String) {
         let ext = stream.container.as_deref().unwrap_or("mp4");
         let ext = if ext == "m3u8" { "ts" } else { ext };
         let dest = dir.join(format!("{stem}.{ext}"));
+        active_files.add(&dest);
         let mut cb = progress(state, 0);
         let result = if stream.kind == StreamKind::Hls {
             getgo_net::download_hls(&ctx.http, &stream.url, &dest, &stream.headers, &mut cb)
@@ -408,8 +797,8 @@ fn run_job(state: &Arc<State>, id: u64, url: String, quality: String) {
     fail(state, format!("فشل التحميل: {last_err}"));
 }
 
-fn run_canary() -> serde_json::Value {
-    let ctx = match make_ctx(Some(1080)) {
+fn run_canary(state: &Arc<State>) -> serde_json::Value {
+    let ctx = match make_ctx(state, Some(1080)) {
         Ok(c) => c, Err(e) => return serde_json::json!({"error": e}),
     };
     let registry = ExtractorRegistry::new();
@@ -430,3 +819,52 @@ fn run_canary() -> serde_json::Value {
 }
 
 const INDEX_HTML: &str = include_str!("index.html");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalization_unifies_tracking_variants() {
+        assert_eq!(normalize_url_key("https://www.tiktok.com/@u/video/123?is_from_webapp=1&_r=1"),
+            normalize_url_key("https://tiktok.com/@other/video/123"));
+        assert_eq!(normalize_url_key("https://pin.it/AbC?x=1"), "pinterest-short:AbC");
+        assert_eq!(normalize_url_key("https://www.pinterest.com/pin/456/?utm_source=x"), "pinterest:456");
+        assert_eq!(normalize_url_key("https://www.instagram.com/reel/XYZ/?igsh=abc"), "instagram:XYZ");
+        assert_eq!(normalize_url_key("https://www.facebook.com/watch/?v=789&ref=share"), "facebook:789");
+        assert_eq!(cache_key("https://vt.tiktok.com/AbC/", "1080"),
+            cache_key("https://vt.tiktok.com/AbC?y=1", "1080p"));
+    }
+
+    #[test]
+    fn visitor_ip_only_trusts_proxy_headers_from_loopback() {
+        let mut headers = HashMap::new();
+        headers.insert("cf-connecting-ip".into(), "203.0.113.7".into());
+        assert_eq!(visitor_ip(Some("127.0.0.1".parse().unwrap()), &headers), "203.0.113.7");
+        assert_eq!(visitor_ip(Some("198.51.100.9".parse().unwrap()), &headers), "198.51.100.9");
+    }
+
+    #[test]
+    fn cleanup_removes_old_temp_but_keeps_protected() {
+        let dir = std::env::temp_dir().join(format!("getgo-cleanup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_temp = dir.join("x.mp4.part");
+        let protected = dir.join("y.mp4.part");
+        let fresh = dir.join("z.mp4");
+        for path in [&old_temp, &protected, &fresh] { std::fs::write(path, b"x").unwrap(); }
+        // نرجع mtime بساعة للملفات المؤقتة عبر touch -d إن توفر، وإلا نتخطى الجزء الزمني.
+        let touched = std::process::Command::new("touch")
+            .args(["-d", "1 hour ago"]).arg(&old_temp).arg(&protected)
+            .status().map(|s| s.success()).unwrap_or(false);
+        if touched {
+            let mut keep = HashSet::new();
+            keep.insert(dir.join("y.mp4"));
+            cleanup_downloads(&dir, &keep);
+            assert!(!old_temp.exists());
+            assert!(protected.exists());
+            assert!(fresh.exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
