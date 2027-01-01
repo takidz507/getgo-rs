@@ -116,3 +116,17 @@ curl http://127.0.0.1:8787/api/health
   ما تعرضش 8787 مباشرة للإنترنت.
 - أسماء الملفات تحافظ على العربية والإيموجي مع حذف التحكم/Bidi،
   والتنزيل يرسل `Content-Disposition` بـUTF-8 (`filename*`) وfallback ASCII.
+
+### Zero-Disk Streaming pass-through
+
+- `POST /api/stream-token`: allowlist + Turnstile عند تفعيله + استخراج
+  مكاشي، ثم token HMAC-SHA256 صالح 10 دقائق. بيانات stream والheaders
+  تبقى على السيرفر، ماشي داخل token.
+- `GET /api/stream?token=...`: تمرير بايتات CDN للزائر مباشرة بلا قرص،
+  Range مدعوم، سقف افتراضي 500MB (`GETGO_STREAM_MAX_BYTES`)،
+  وستريمان متزامنان كحد أقصى.
+- ملف مباشر واحد فقط؛ HLS أو فيديو+صوت منفصلين يرجعو job+mux.
+- **حد bandwidth صريح**: الـVPS يدفع تحميلًا من CDN ورفعًا للزائر معًا؛
+  Zero-Disk يوفر قرصًا وانتظار mux، ما يوفرش bandwidth.
+- سر HMAC من `GETGO_STREAM_SECRET` ‏(32+ حرف) أو ephemeral عند غيابه؛
+  التوكنات تبطل عند إعادة تشغيل الخدمة في الحالة الثانية.

@@ -2,6 +2,8 @@
 //! يدمج محرك getgo-rs: info/doctor، اختيار جودة، تحميل مع progress، قائمة مهام، mux.
 //! بلا نشر عام افتراضيًا: يربط 127.0.0.1:8787 (HOST/PORT env للـVPS خلف reverse proxy).
 use getgo_core::{sanitize_filename, DownloadEvent, MediaInfo, StreamKind};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use getgo_extractors::{ExtractorContext, ExtractorRegistry};
 use getgo_net::HttpClient;
 use getgo_rules::{default_cache_path, load_rules};
@@ -84,6 +86,98 @@ struct CacheStats {
     coalesced: AtomicU64,
 }
 
+#[derive(Clone)]
+struct StreamGrant {
+    url: String,
+    headers: HashMap<String, String>,
+    file_name: String,
+    max_bytes: u64,
+    expires_at: Instant,
+}
+
+fn stream_secret() -> Vec<u8> {
+    if let Ok(secret) = std::env::var("GETGO_STREAM_SECRET") {
+        if secret.len() >= 32 { return secret.into_bytes(); }
+        eprintln!("GETGO_STREAM_SECRET too short; using ephemeral stream secret");
+    }
+    let mut buf = vec![0u8; 32];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read as _;
+        if file.read_exact(&mut buf).is_ok() { return buf; }
+    }
+    // fallback أخير: وقت + pid (البيئة المستهدفة Linux وعندها /dev/urandom)
+    let seed = format!("{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos()).unwrap_or(0));
+    use sha2::Digest as _;
+    Sha256::digest(seed.as_bytes()).to_vec()
+}
+
+fn b64url(data: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 { out.push(TABLE[(n >> 6) as usize & 63] as char); }
+        if chunk.len() > 2 { out.push(TABLE[n as usize & 63] as char); }
+    }
+    out
+}
+fn b64url_decode(text: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'), b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52), b'-' => Some(62), b'_' => Some(63),
+        _ => None,
+    };
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 == 1 { return None; }
+    let mut out = Vec::new();
+    for chunk in bytes.chunks(4) {
+        let mut vals = [0u8; 4];
+        for (i, c) in chunk.iter().enumerate() { vals[i] = val(*c)?; }
+        let n = ((vals[0] as u32) << 18) | ((vals[1] as u32) << 12)
+            | ((vals[2] as u32) << 6) | vals[3] as u32;
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 { out.push((n >> 8) as u8); }
+        if chunk.len() > 3 { out.push(n as u8); }
+    }
+    Some(out)
+}
+fn sign_stream_token(secret: &[u8], jti: &str, exp_unix: u64) -> String {
+    let payload = format!("{jti}.{exp_unix}");
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC key");
+    mac.update(payload.as_bytes());
+    format!("{}.{}", b64url(payload.as_bytes()), b64url(&mac.finalize().into_bytes()))
+}
+fn verify_stream_token(secret: &[u8], token: &str) -> Option<String> {
+    let (payload_b64, sig_b64) = token.split_once('.')?;
+    let payload = String::from_utf8(b64url_decode(payload_b64)?).ok()?;
+    let sig = b64url_decode(sig_b64)?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).ok()?;
+    mac.update(payload.as_bytes());
+    mac.verify_slice(&sig).ok()?;
+    let (jti, exp) = payload.rsplit_once('.')?;
+    let exp: u64 = exp.parse().ok()?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    if exp < now { return None; }
+    Some(jti.to_string())
+}
+fn random_id() -> String {
+    let mut buf = [0u8; 16];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read as _;
+        let _ = file.read_exact(&mut buf);
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn stream_max_bytes() -> u64 {
+    std::env::var("GETGO_STREAM_MAX_BYTES").ok().and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0).unwrap_or(500_000_000)
+}
+
 struct State {
     jobs: Mutex<HashMap<u64, Job>>,
     next_id: Mutex<u64>,
@@ -98,6 +192,9 @@ struct State {
     turnstile: TurnstileConfig,
     started_at: Instant,
     connections: AtomicUsize,
+    stream_grants: Mutex<HashMap<String, StreamGrant>>,
+    stream_secret: Vec<u8>,
+    active_streams: AtomicUsize,
 }
 fn rate_ok(state:&Arc<State>, ip:&str, kind:&str, max:usize, secs:u64)->bool{
     let key=format!("{ip}:{kind}"); let now=std::time::Instant::now();
@@ -180,6 +277,8 @@ fn main() {
         extract_starts: Mutex::new(Vec::new()), shared_limiter: Mutex::new(None),
         active_files: Mutex::new(HashSet::new()), turnstile,
         started_at: Instant::now(), connections: AtomicUsize::new(0),
+        stream_grants: Mutex::new(HashMap::new()), stream_secret: stream_secret(),
+        active_streams: AtomicUsize::new(0),
     });
     cleanup_downloads(&state.downloads, &HashSet::new());
     spawn_cleanup(state.clone());
@@ -210,6 +309,95 @@ fn quality_cap(q: &str) -> Option<u32> {
     match q { "best" | "2160" | "4k" => None, other => other.trim_end_matches('p').parse().ok() }
 }
 
+fn write_json_error(stream: &mut TcpStream, status: u16, message: &str) {
+    let payload = serde_json::to_vec(&serde_json::json!({"error": message})).unwrap_or_default();
+    let reason = match status { 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found",
+        410 => "Gone", 413 => "Payload Too Large", 429 => "Too Many Requests", _ => "Error" };
+    let _ = stream.write_all(format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+        payload.len()).as_bytes());
+    let _ = stream.write_all(&payload);
+}
+
+/// Zero-Disk pass-through: بايتات CDN -> الزائر مباشرة، بلا ملف على القرص.
+/// الحد الصريح: bandwidth الـVPS يتحمل التحميل والرفع معًا؛ هذا يوفر قرص
+/// ووقت mux، ماشي bandwidth.
+fn handle_stream(stream: &mut TcpStream, state: &Arc<State>, path: &str,
+    headers: &HashMap<String, String>, ip: &str) {
+    if !rate_ok(state, ip, "stream", 10, 600) {
+        return write_json_error(stream, 429, "rate limited");
+    }
+    let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let token = query.split('&').filter_map(|pair| pair.split_once('='))
+        .find(|(k, _)| *k == "token").map(|(_, v)| v.to_string()).unwrap_or_default();
+    let Some(jti) = verify_stream_token(&state.stream_secret, &token) else {
+        return write_json_error(stream, 403, "invalid or expired download token");
+    };
+    let grant = {
+        let mut grants = state.stream_grants.lock().unwrap();
+        grants.retain(|_, g| g.expires_at > Instant::now());
+        grants.get(&jti).cloned()
+    };
+    let Some(grant) = grant else {
+        return write_json_error(stream, 410, "download token expired");
+    };
+    if state.active_streams.fetch_add(1, Ordering::Relaxed) >= 2 {
+        state.active_streams.fetch_sub(1, Ordering::Relaxed);
+        return write_json_error(stream, 429, "busy: max 2 concurrent streams");
+    }
+    struct StreamGuard(Arc<State>);
+    impl Drop for StreamGuard {
+        fn drop(&mut self) { self.0.active_streams.fetch_sub(1, Ordering::Relaxed); }
+    }
+    let _guard = StreamGuard(state.clone());
+    if getgo_net::validate_public_url(&grant.url).is_err() {
+        return write_json_error(stream, 403, "blocked stream URL");
+    }
+    let client = HttpClient::with_timeout(getgo_net::DEFAULT_UA, 3600);
+    let range = headers.get("range").cloned();
+    let extra = range.as_ref().map(|value| ("Range", value.clone()));
+    let mut resp = match client.get_validated(&grant.url, &grant.headers, extra) {
+        Ok(resp) => resp,
+        Err(_) => return write_json_error(stream, 502, "upstream stream unavailable"),
+    };
+    let status = resp.status().as_u16();
+    if !matches!(status, 200 | 206) {
+        return write_json_error(stream, 502, "upstream stream unavailable");
+    }
+    let content_length = resp.headers().get("content-length")
+        .and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    if content_length.map(|len| len > grant.max_bytes).unwrap_or(false) {
+        return write_json_error(stream, 413, "file exceeds streaming size cap");
+    }
+    let content_type = resp.headers().get("content-type")
+        .and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
+    let content_range = resp.headers().get("content-range")
+        .and_then(|v| v.to_str().ok()).map(str::to_string);
+    let mut head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nConnection: close\r\nCache-Control: no-store\r\n{}\r\n",
+        if status == 206 { "Partial Content" } else { "OK" },
+        content_disposition(&grant.file_name));
+    if let Some(len) = content_length { head.push_str(&format!("Content-Length: {len}\r\n")); }
+    if let Some(value) = content_range { head.push_str(&format!("Content-Range: {value}\r\n")); }
+    head.push_str("\r\n");
+    if stream.write_all(head.as_bytes()).is_err() { return; }
+    let mut reader = resp.body_mut().as_reader();
+    let mut buf = [0u8; 64 * 1024];
+    let mut sent = 0u64;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                sent += n as u64;
+                if sent > grant.max_bytes { break; } // قطع عند تجاوز السقف
+                if stream.write_all(&buf[..n]).is_err() { break; }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = stream.flush();
+}
+
 fn handle(mut stream: TcpStream, state: &Arc<State>) {
     // سقف اتصالات متزامنة: عطل/إغراق اتصال ما يطيحش باقي الخدمة.
     if state.connections.fetch_add(1, Ordering::Relaxed) >= 128 {
@@ -227,6 +415,10 @@ fn handle(mut stream: TcpStream, state: &Arc<State>) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let Some((method, path, headers, body)) = read_request(&mut stream) else { return };
     let ip = visitor_ip(peer, &headers);
+    if method == "GET" && path.split('?').next() == Some("/api/stream") {
+        handle_stream(&mut stream, state, &path, &headers, &ip);
+        return;
+    }
     let (status, ctype, payload, extra_header): (u16, &str, Vec<u8>, Option<String>) =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| route(&method, &path, &body, state, &ip)))
             .unwrap_or_else(|_| json_resp(500, serde_json::json!({"error":"internal error, try again"})));
@@ -362,6 +554,7 @@ fn route(method: &str, path: &str, body: &str, state: &Arc<State>, ip: &str) -> 
                 "jobs": { "active": count(&["queued","extracting","downloading","muxing"]),
                     "done": count(&["done"]), "failed": count(&["failed"]) },
                 "connections": state.connections.load(Ordering::Relaxed),
+                "active_streams": state.active_streams.load(Ordering::Relaxed),
                 "downloads_bytes": downloads_bytes(&state.downloads),
                 "turnstile_verify_enabled": state.turnstile.enabled(),
                 "cache": { "entries": state.cache.entry_count(),
@@ -385,6 +578,65 @@ fn route(method: &str, path: &str, body: &str, state: &Arc<State>, ip: &str) -> 
                 Ok(info) => json_resp(200, info_json(&info)),
                 Err(e) => json_resp(200, serde_json::json!({"error": e})),
             }
+        }
+        ("POST", "/api/stream-token") => {
+            if !rate_ok(state, ip, "stream-token", 5, 600) {
+                return json_resp(429, serde_json::json!({"error":"rate limited: max 5 stream tokens / 10 min"}));
+            }
+            let req: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            if let Err(e) = verify_turnstile(state, &req, ip) {
+                return json_resp(403, serde_json::json!({"error": e}));
+            }
+            let url = req["url"].as_str().unwrap_or("").trim().to_string();
+            let quality = req["quality"].as_str().unwrap_or("1080").to_string();
+            if url.is_empty() { return json_resp(400, serde_json::json!({"error": "حط رابط أولًا"})); }
+            if let Err(e) = getgo_net::validate_supported_web_url(&url) {
+                return json_resp(400, serde_json::json!({"error": e.to_string()}));
+            }
+            let info = match extract_cached(state, &url, &quality) {
+                Ok(info) => info,
+                Err(e) => return json_resp(200, serde_json::json!({"error": e})),
+            };
+            let cap = quality_cap(&quality);
+            // pass-through لملف مباشر واحد فقط؛ HLS والزوج المنفصل يبقاو job+mux.
+            let stream = if quality == "audio" {
+                info.best_audio()
+            } else {
+                info.download_candidates(cap).into_iter()
+                    .find(|s| s.kind == StreamKind::Muxed)
+            };
+            let Some(stream) = stream else {
+                return json_resp(409, serde_json::json!({
+                    "error": "streaming unavailable for this format; use download job",
+                    "fallback": "job" }));
+            };
+            let max_bytes = stream_max_bytes();
+            if stream.filesize.map(|len| len > max_bytes).unwrap_or(false) {
+                return json_resp(413, serde_json::json!({
+                    "error": "file exceeds streaming size cap", "fallback": "job" }));
+            }
+            if getgo_net::validate_public_url(&stream.url).is_err() {
+                return json_resp(403, serde_json::json!({"error": "blocked stream URL"}));
+            }
+            let ext = stream.container.as_deref().unwrap_or("mp4");
+            let file_name = format!("{}.{}", sanitize_filename(&info.title, &info.id), ext);
+            let jti = random_id();
+            let exp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() + 600).unwrap_or(0);
+            {
+                let mut grants = state.stream_grants.lock().unwrap();
+                grants.retain(|_, g| g.expires_at > Instant::now());
+                grants.insert(jti.clone(), StreamGrant {
+                    url: stream.url.clone(), headers: stream.headers.clone(),
+                    file_name: file_name.clone(), max_bytes,
+                    expires_at: Instant::now() + Duration::from_secs(600),
+                });
+            }
+            let token = sign_stream_token(&state.stream_secret, &jti, exp);
+            json_resp(200, serde_json::json!({
+                "stream_url": format!("/api/stream?token={token}"),
+                "file_name": file_name, "expires_in_secs": 600,
+                "max_bytes": max_bytes, "zero_disk": true }))
         }
         ("POST", "/api/jobs") => {
             if !rate_ok(state, ip, "jobs", 5, 600) { return json_resp(429, serde_json::json!({"error":"rate limited: max 5 jobs / 10 min"})); }
@@ -847,6 +1099,18 @@ mod tests {
         assert_eq!(normalize_url_key("https://www.facebook.com/watch/?v=789&ref=share"), "facebook:789");
         assert_eq!(cache_key("https://vt.tiktok.com/AbC/", "1080"),
             cache_key("https://vt.tiktok.com/AbC?y=1", "1080p"));
+    }
+
+    #[test]
+    fn stream_token_hmac_expiry_and_tamper() {
+        let secret = b"0123456789abcdef0123456789abcdef";
+        let exp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_secs() + 600;
+        let token = sign_stream_token(secret, "abc123", exp);
+        assert_eq!(verify_stream_token(secret, &token).as_deref(), Some("abc123"));
+        assert!(verify_stream_token(secret, &format!("{token}x")).is_none());
+        let expired = sign_stream_token(secret, "abc123", 1);
+        assert!(verify_stream_token(secret, &expired).is_none());
     }
 
     #[test]

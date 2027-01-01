@@ -198,7 +198,7 @@ impl HttpClient {
         }
     }
     /// GET مع تتبع redirects يدويًا والتحقق من كل وجهة قبل طلبها.
-    fn get_validated(&self, url: &str, headers: &HashMap<String, String>,
+    pub fn get_validated(&self, url: &str, headers: &HashMap<String, String>,
         extra_header: Option<(&str, String)>)
         -> Result<ureq::http::Response<ureq::Body>, NetError> {
         let mut current = url.to_string();

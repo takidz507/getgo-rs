@@ -478,6 +478,15 @@ $("dlBtn").onclick = async () => {
   if(!payload().url){ $("result").style.display="block"; $("result").innerHTML='<p class="err">'+t().pasteFirst+'</p>'; return; }
   $("dlBtn").disabled = true;
   try{
+    // Zero-Disk أولًا لملف مباشر واحد؛ HLS/دمج/حجم كبير يرجع job تلقائيًا.
+    const streamed = await postVerified("/api/stream-token", payload());
+    if(streamed.stream_url){
+      const a = document.createElement("a");
+      a.href = streamed.stream_url;
+      a.download = streamed.file_name || "video";
+      document.body.appendChild(a); a.click(); a.remove();
+      return;
+    }
     const d = await postVerified("/api/jobs", payload());
     if(d.error){ $("result").style.display="block"; $("result").innerHTML='<p class="err">'+esc(d.error)+'</p>'; }
     await refreshJobs();
