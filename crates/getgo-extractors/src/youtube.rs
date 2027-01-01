@@ -20,6 +20,7 @@ pub struct VisitorSession {
     pub visitor_data: Option<String>,
     pub visitor_source: Option<&'static str>,
     pub signature_timestamp: Option<u64>,
+    pub player_js_url: Option<String>,
     pub bootstrap_note: Option<String>,
 }
 
@@ -34,7 +35,12 @@ impl Extractor for YouTubeExtractor {
         let video_id = video_id_from_url(url)
             .ok_or_else(|| ExtractError::UnsupportedUrl(url.to_string()))?;
         let yt = &ctx.rules.sites.youtube;
-        let session = fetch_visitor_session(ctx, &video_id);
+        // دائرة موقع: إذا IP محجوب BotCheck، ما نضربوش YouTube أصلًا حتى يخلص cooldown
+        if let Some(left) = ctx.health.is_open("youtube", "__site__") {
+            return Err(ExtractError::BotCheck { site: "youtube",
+                detail: format!("bot check on this network; cooling down {left}s before retrying YouTube") });
+        }
+        let mut session = cached_visitor_session(ctx, &video_id);
         if std::env::var_os("GETGO_DEBUG").is_some() {
             eprintln!(
                 "[youtube] visitor_data_present={} source={} sts={:?} note={}",
@@ -52,9 +58,19 @@ impl Extractor for YouTubeExtractor {
         let mut attempts_log: Vec<String> = Vec::new();
         let mut client_errors: Vec<(String, ExtractError)> = Vec::new();
         let mut botchecks = 0u32;
+        let mut successes = 0u32;
+        let mut notfounds = 0u32;
         for client_key in &strategies {
             if merged.as_ref().map(|m| m.max_height() >= desired).unwrap_or(false) { break; }
+            // تقليل الطلبات: نجاح ANDROID عادة هو الأعلى؛ ما نكملوش بحث جودة بعده.
+            // نجاح عميل آخر: محاولة إضافية واحدة برك، ماشي كل العملاء.
+            if successes >= 2 { break; }
+            if successes == 1 && client_key == "ANDROID_VR" { break; }
+            if matches!(client_key.as_str(), "WEB" | "TVHTML5") && session.signature_timestamp.is_none() {
+                ensure_signature_timestamp(ctx, &mut session);
+            }
             if botchecks >= ctx.rules.resilience.max_botcheck_strategies.max(1) && merged.is_none() { break; }
+            if notfounds >= 2 && merged.is_none() { break; } // عميلان اتفقا unavailable: بلا ضرب زائد
             let one = vec![client_key.clone()];
             let result = crate::resilience::run_strategies(
                 "youtube", &one, &ctx.rules.resilience, &ctx.limiter, Some(&ctx.health), false,
@@ -70,16 +86,20 @@ impl Extractor for YouTubeExtractor {
             );
             match result {
                 Ok((info, report)) => {
+                    successes += 1;
+                    let from_android = client_key == "ANDROID";
                     attempts_log.extend(report.attempts.iter().map(|a| format!("{}#{}:{}:{}p", a.strategy, a.attempt, a.outcome, info.max_height())));
                     match &mut merged {
                         None => merged = Some(info),
                         Some(m) => { m.streams.extend(info.streams); m.warnings.extend(info.warnings); m.dedupe_streams(); }
                     }
+                    if from_android { break; }
                 }
                 Err((e, report)) => {
                     attempts_log.extend(report.attempts.iter().map(|a| format!("{}#{}:{}", a.strategy, a.attempt, a.outcome)));
                     let skipped = report.attempts.iter().any(|a| a.outcome.starts_with("skipped_circuit_open"));
                     if e.kind() == getgo_core::ErrorKind::BotCheck && !skipped { botchecks += 1; }
+                    if e.kind() == getgo_core::ErrorKind::NotFound { notfounds += 1; }
                     client_errors.push((client_key.clone(), e));
                 }
             }
@@ -93,7 +113,10 @@ impl Extractor for YouTubeExtractor {
                 }
                 Ok(info)
             }
-            None => Err(combine_client_errors(client_errors)),
+            None => {
+                if botchecks >= 2 { ctx.health.record_site_cooldown("youtube", ctx.rules.resilience.botcheck_cooldown_secs); }
+                Err(verify_with_oembed(ctx, &video_id, combine_client_errors(client_errors)))
+            }
         }
     }
 }
@@ -131,7 +154,57 @@ fn combine_client_errors(errors: Vec<(String, ExtractError)>) -> ExtractError {
     }
 }
 
-/// جلب visitorData + sts من صفحة watch العامة بلا حساب. الفشل ماشي قاتل:
+
+/// استمرارية جلسة الزائر داخل العملية (30 دقيقة): نفس visitorData بدل جلسة جديدة كل طلب،
+/// وبلا تخزين على القرص وبلا ظهور في أي رسالة.
+fn cached_visitor_session(ctx: &ExtractorContext, video_id: &str) -> VisitorSession {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(Instant, VisitorSession)>> = Mutex::new(None);
+    {
+        let guard = CACHE.lock().unwrap();
+        if let Some((at, session)) = &*guard {
+            if at.elapsed() < Duration::from_secs(1800) && session.visitor_data.is_some() {
+                return session.clone();
+            }
+        }
+    }
+    let session = fetch_visitor_session(ctx, video_id);
+    if session.visitor_data.is_some() {
+        *CACHE.lock().unwrap() = Some((Instant::now(), session.clone()));
+    }
+    session
+}
+
+/// sts يُجلب كسولًا فقط إذا وصلنا فعلًا لWEB/TVHTML5 (يوفر طلب base.js في أغلب الحالات).
+fn ensure_signature_timestamp(_ctx: &ExtractorContext, session: &mut VisitorSession) {
+    if session.signature_timestamp.is_some() { return; }
+    if let Some(js_url) = &session.player_js_url {
+        let http = getgo_net::HttpClient::new(getgo_net::DEFAULT_UA);
+        if let Ok(js) = http.get_text(js_url, &HashMap::new()) {
+            if js.status == 200 { session.signature_timestamp = parse_signature_timestamp(&js.body); }
+        }
+    }
+}
+
+/// تحقق oEmbed عند الفشل: يفرق بين فيديو unavailable/private وبين BotCheck تاع IP.
+pub fn oembed_verdict(status: u16) -> Option<bool> {
+    match status { 200 => Some(true), 400 | 401 | 403 | 404 => Some(false), _ => None }
+}
+fn verify_with_oembed(ctx: &ExtractorContext, video_id: &str, err: ExtractError) -> ExtractError {
+    if err.kind() == getgo_core::ErrorKind::NotFound { return err; }
+    let url = format!("https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={video_id}&format=json");
+    let Ok(resp) = ctx.http.get_text(&url, &HashMap::new()) else { return err };
+    match oembed_verdict(resp.status) {
+        Some(false) => ExtractError::NotFound("video unavailable or private (oEmbed)".into()),
+        Some(true) if err.kind() == getgo_core::ErrorKind::BotCheck => ExtractError::BotCheck {
+            site: "youtube",
+            detail: "video is public (oEmbed OK) but YouTube bot-checks this network/IP; try later or from the app on a residential connection".into() },
+        _ => err,
+    }
+}
+
+/// جلب visitorData من صفحة watch؛ sts كسول لاحقًا. من صفحة watch العامة بلا حساب. الفشل ماشي قاتل:
 /// نكمل بلا visitorData ونوثق السبب في bootstrap_note.
 pub fn fetch_visitor_session(ctx: &ExtractorContext, video_id: &str) -> VisitorSession {
     let mut session = VisitorSession::default();
@@ -164,35 +237,7 @@ pub fn fetch_visitor_session(ctx: &ExtractorContext, video_id: &str) -> VisitorS
     if session.visitor_data.is_none() && session.bootstrap_note.is_none() {
         session.bootstrap_note = Some("visitorData not found in watch page".into());
     }
-    // sts من base.js (لWEB/TVHTML5)
-    if let Some(js_url) = parse_player_js_url(&resp.body) {
-        match http.get_text(&js_url, &HashMap::new()) {
-            Ok(js) if js.status == 200 => {
-                session.signature_timestamp = parse_signature_timestamp(&js.body);
-                if session.signature_timestamp.is_none() {
-                    let note = "sts not found in base.js".to_string();
-                    session.bootstrap_note = Some(match session.bootstrap_note {
-                        Some(old) => format!("{old}; {note}"),
-                        None => note,
-                    });
-                }
-            }
-            Ok(js) => {
-                let note = format!("base.js HTTP {}", js.status);
-                session.bootstrap_note = Some(match session.bootstrap_note {
-                    Some(old) => format!("{old}; {note}"),
-                    None => note,
-                });
-            }
-            Err(e) => {
-                let note = format!("base.js fetch error: {e}");
-                session.bootstrap_note = Some(match session.bootstrap_note {
-                    Some(old) => format!("{old}; {note}"),
-                    None => note,
-                });
-            }
-        }
-    }
+    session.player_js_url = parse_player_js_url(&resp.body);
     session
 }
 
@@ -753,6 +798,12 @@ mod tests {
         assert_eq!(parse_visitor_id_cookie("visitor_id=Cgtjb29raWU; Path=/; Domain=.youtube.com"), Some("Cgtjb29raWU".into()));
     }
     #[test]
+    fn oembed_verdicts() {
+        assert_eq!(oembed_verdict(200), Some(true));
+        assert_eq!(oembed_verdict(400), Some(false));
+        assert_eq!(oembed_verdict(500), None);
+    }
+    #[test]
     fn request_headers_body_match() {
         let rules = getgo_rules::Rules::embedded().unwrap();
         let client = rules.sites.youtube.clients.get("WEB").unwrap();
@@ -760,6 +811,7 @@ mod tests {
             visitor_data: Some("Cgt2aXNpdG9y".into()),
             visitor_source: Some("watch-ytcfg"),
             signature_timestamp: Some(19876),
+            player_js_url: None,
             bootstrap_note: None,
         };
         let (body, headers) = build_innertube_request("jNQXAC9IVRw", "WEB", client, &session, None);

@@ -223,6 +223,15 @@ mod tests {
         assert!(report.attempts[0].outcome.starts_with("skipped_circuit_open"));
     }
     #[test]
+    fn site_cooldown_escalates_and_opens() {
+        let health = StrategyHealth::in_memory();
+        health.record_site_cooldown("youtube", 900);
+        let left = health.is_open("youtube", "__site__").unwrap();
+        assert!(left > 800 && left <= 900);
+        health.record_site_cooldown("youtube", 900);
+        assert!(health.is_open("youtube", "__site__").unwrap() > 900);
+    }
+    #[test]
     fn rate_limiter_spaces_requests() {
         let rl = RateLimiter::new(30);
         let t = Instant::now();
@@ -287,6 +296,15 @@ impl StrategyHealth {
         let e = map.entry(format!("{site}:{strategy}")).or_default();
         e.failures += 1; e.last_kind = format!("{:?}", err.kind());
         if let Some(cd) = cooldown { e.open_until_unix = now_unix() + cd; }
+        self.save(&map);
+    }
+    /// دائرة على مستوى الموقع (IP محجوب): cooldown متصاعد 1x,2x,4x بسقف ساعة.
+    pub fn record_site_cooldown(&self, site: &str, base_secs: u64) {
+        let mut map = self.entries.lock().unwrap();
+        let e = map.entry(format!("{site}:__site__")).or_default();
+        e.failures += 1; e.last_kind = "BotCheckSite".into();
+        let mult = 1u64 << e.failures.saturating_sub(1).min(2);
+        e.open_until_unix = now_unix() + base_secs.saturating_mul(mult).min(3600);
         self.save(&map);
     }
     pub fn snapshot_json(&self) -> serde_json::Value {
